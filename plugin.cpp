@@ -112,6 +112,33 @@ namespace
     std::mutex                   g_seamTableLock;
     std::map<std::string, float> g_modelSeamHeights;
 
+    // Your glow shape per chest model. Auto = box for chests, round for barrels and the like.
+    enum class Shape
+    {
+        kAuto,
+        kBox,    // glowing line around a box
+        kRound,  // glowing line around a circle
+        kWhole,  // the whole container glows
+        kOff     // no glow for this kind of container
+    };
+    std::map<std::string, Shape> g_modelShapes;
+
+    const char* ShapeName(Shape a_shape)
+    {
+        switch (a_shape) {
+        case Shape::kBox:
+            return "box";
+        case Shape::kRound:
+            return "round";
+        case Shape::kWhole:
+            return "whole";
+        case Shape::kOff:
+            return "off";
+        default:
+            return "auto";
+        }
+    }
+
     std::string Trim(std::string a_text)
     {
         auto notSpace = [](unsigned char c) { return !std::isspace(c); };
@@ -231,8 +258,16 @@ namespace
         {
             std::scoped_lock guard(g_seamTableLock);
             g_modelSeamHeights.clear();
+            g_modelShapes.clear();
             for (auto& [key, value] : values) {
-                if (key.size() > 4 && key.ends_with(".nif")) {
+                if (key.rfind("shape:", 0) == 0) {
+                    const std::string v = ToLower(value);
+                    const Shape shape = v == "box" ? Shape::kBox : v == "round" ? Shape::kRound : v == "whole" ? Shape::kWhole :
+                                        v == "off" ? Shape::kOff : Shape::kAuto;
+                    if (shape != Shape::kAuto) {
+                        g_modelShapes[key.substr(6)] = shape;
+                    }
+                } else if (key.size() > 4 && key.ends_with(".nif")) {
                     try {
                         g_modelSeamHeights[key] = std::clamp(std::stof(value), 0.0f, 1.0f);
                     } catch (...) {
@@ -326,6 +361,10 @@ namespace
             std::scoped_lock guard(g_seamTableLock);
             for (auto& [model, height] : g_modelSeamHeights) {
                 file << model << " = " << height << "\n";
+            }
+            file << "; Your glow shape per chest model: box, round, whole (whole container glows) or off.\n";
+            for (auto& [model, shape] : g_modelShapes) {
+                file << "Shape:" << model << " = " << ShapeName(shape) << "\n";
             }
         }
         Log("Settings saved to ChestGlow.ini.");
@@ -1043,7 +1082,7 @@ namespace
 
     // Adds the seam glow (and, if turned on, a real light) to a chest. Returns false if
     // the seam model isn't available, so the caller can fall back to the whole-chest glow.
-    bool AddSeamLight(RE::TESObjectREFR* a_chest, int a_tier)
+    bool AddSeamLight(RE::TESObjectREFR* a_chest, int a_tier, Shape a_shape)
     {
         auto* model = a_chest->Get3D();
         auto* root = model ? model->AsNode() : nullptr;
@@ -1062,7 +1101,9 @@ namespace
         }
 
         // Round containers (barrels...) get the round band; everything else the box band.
-        const bool  round = IsRoundContainer(a_chest, maxX - minX, maxY - minY) && GetRingTemplate(a_tier);
+        const bool wantRound = a_shape == Shape::kRound ||
+                               (a_shape == Shape::kAuto && IsRoundContainer(a_chest, maxX - minX, maxY - minY));
+        const bool round = wantRound && GetRingTemplate(a_tier);
         auto* seamTemplate = round ? GetRingTemplate(a_tier) : GetSeamTemplate(a_tier);
         if (!seamTemplate) {
             return false;
@@ -1177,6 +1218,9 @@ namespace
         if (g_settings.lightSurroundings && g_lightForms[a_tier]) {
             light = GenDynamicLight(g_lightForms[a_tier], a_chest, holder);
             holder->Update(update);
+            if (!light && g_settings.detailedLog) {
+                Log("The game didn't create the floor/wall light for this chest (it may be at its limit of lights).");
+            }
         }
 
         entry.node.reset(holder);
@@ -1299,12 +1343,28 @@ namespace
         return g_settings.enabled ? a_report.tier : NO_TIER;
     }
 
+    Shape ShapeFor(RE::TESObjectREFR* a_chest)
+    {
+        const std::string model = GetModelPath(a_chest);
+        std::scoped_lock  guard(g_seamTableLock);
+        auto              it = g_modelShapes.find(model);
+        return it != g_modelShapes.end() ? it->second : Shape::kAuto;
+    }
+
+    // Like DesiredTier, but no glow for chest types you switched off.
+    int WantedTier(RE::TESObjectREFR* a_chest, const ChestReport& a_report)
+    {
+        return ShapeFor(a_chest) == Shape::kOff ? NO_TIER : DesiredTier(a_report);
+    }
+
     // Puts the right glow on a chest (or none).
     void SetGlow(RE::TESObjectREFR* a_chest, int a_tier, const ChestReport& a_report)
     {
         RemoveGlow(a_chest);
-        if (a_tier < TIER_COUNT) {
-            if (!g_settings.seamLight || !AddSeamLight(a_chest, a_tier)) {
+        const Shape shape = ShapeFor(a_chest);
+        if (a_tier < TIER_COUNT && shape != Shape::kOff) {
+            const bool line = g_settings.seamLight && shape != Shape::kWhole;
+            if (!line || !AddSeamLight(a_chest, a_tier, shape)) {
                 PlayShader(a_chest, g_shaders[a_tier], -1.0f);  // -1 = glow until we remove it
             }
             if (g_settings.showConsoleMessages) {
@@ -1353,7 +1413,7 @@ namespace
         const ChestReport report = CheckChest(a_chest);
         LogCheck(a_chest, report, a_source);
         RememberReport(report);
-        SetGlow(a_chest, DesiredTier(report), report);
+        SetGlow(a_chest, WantedTier(a_chest, report), report);
     }
 
     // Run the check a moment later, on the game's main thread (the safe way).
@@ -1465,7 +1525,7 @@ namespace
                 Log("  checking " + Describe(chest));
             }
             const ChestReport report = CheckChest(chest);
-            const int         want = DesiredTier(report);
+            const int         want = WantedTier(chest, report);
             const auto        it = current.find(chest);
             const int         have = it != current.end() ? it->second : NO_TIER;
 
@@ -1804,6 +1864,35 @@ namespace
                 std::scoped_lock guard(g_lookedAtLock);
                 g_lookedAt.source = useOwn ? SeamSource::kYours : (std::isnan(info.detected) || !g_settings.autoDetectSeam ? SeamSource::kDefault : SeamSource::kLid);
                 g_lookedAt.inUse = useOwn ? height : (g_lookedAt.source == SeamSource::kLid ? info.detected : g_settings.seamHeight);
+            }
+            // Glow shape for this chest type.
+            Shape shape = Shape::kAuto;
+            {
+                std::scoped_lock guard(g_seamTableLock);
+                if (auto it = g_modelShapes.find(info.model); it != g_modelShapes.end()) {
+                    shape = it->second;
+                }
+            }
+            Text("Glow shape for this chest type: %s", ShapeName(shape));
+            const struct
+            {
+                const char* label;
+                Shape       shape;
+            } choices[] = { { "Auto", Shape::kAuto }, { "Box line", Shape::kBox }, { "Round line", Shape::kRound },
+                { "Whole glow", Shape::kWhole }, { "No glow", Shape::kOff } };
+            for (std::size_t i = 0; i < std::size(choices); ++i) {
+                if (i > 0) {
+                    g_sameLine(0.0f, -1.0f);
+                }
+                if (g_button(choices[i].label, { 0.0f, 0.0f })) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    if (choices[i].shape == Shape::kAuto) {
+                        g_modelShapes.erase(info.model);
+                    } else {
+                        g_modelShapes[info.model] = choices[i].shape;
+                    }
+                    changed = true;
+                }
             }
             Text("Press Save settings to keep it.");
             return changed;

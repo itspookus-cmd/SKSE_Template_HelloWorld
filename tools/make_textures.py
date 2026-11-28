@@ -83,7 +83,11 @@ def write_dds(path, alpha):
 if __name__ == "__main__":
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     out.mkdir(parents=True, exist_ok=True)
-    write_dds(out / "SeamBand.dds", band())
-    write_dds(out / "SeamRay.dds", ray())
-    write_dds(out / "SeamFlare.dds", flare())
-    print("Saved 3 textures to", out)
+    # One copy per tier. The game shares one glow material between models whose
+    # textures match, which would make every tier take the same color.
+    tiers = ["Legendary", "Epic", "Common"]
+    for tier in tiers:
+        write_dds(out / f"SeamBand{tier}.dds", band())
+        write_dds(out / f"SeamRay{tier}.dds", ray())
+        write_dds(out / f"SeamFlare{tier}.dds", flare())
+    print(f"Saved {3 * len(tiers)} textures to", out)

@@ -190,33 +190,39 @@ namespace
 		return nif.Save(path, options) == 0;
 	}
 
-	bool BuildRay(const std::string& path, Color4 color)
+	// Textures are per tier (see make_textures.py), so each tier gets its own material.
+	std::string Tex(const char* a_part, const std::string& a_tier)
+	{
+		return std::string("textures\\ChestGlow\\") + a_part + a_tier + ".dds";
+	}
+
+	bool BuildRay(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
 		nif.Create(NiVersion::getSSE());
 		nif.GetRootNode()->name.get() = "ChestGlowRay";
-		AddPart(nif, "Ray", MakeSingleRay(), "textures\\ChestGlow\\SeamRay.dds", color,
+		AddPart(nif, "Ray", MakeSingleRay(), Tex("SeamRay", tier), color,
 			Vector3(0.0f, 0.0f, RAY_HEIGHT * 0.5f), RAY_HEIGHT);
 		return Save(nif, path);
 	}
 
-	bool BuildRing(const std::string& path, Color4 color)
+	bool BuildRing(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
 		nif.Create(NiVersion::getSSE());
 		nif.GetRootNode()->name.get() = "ChestGlowSeamRing";
-		AddPart(nif, "Band", MakeRingBand(), "textures\\ChestGlow\\SeamBand.dds", color);
+		AddPart(nif, "Band", MakeRingBand(), Tex("SeamBand", tier), color);
 		return Save(nif, path);
 	}
 
-	bool Build(const std::string& path, Color4 color)
+	bool Build(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
 		nif.Create(NiVersion::getSSE());
 		nif.GetRootNode()->name.get() = "ChestGlowSeam";
 
-		AddPart(nif, "Band", MakeBand(), "textures\\ChestGlow\\SeamBand.dds", color);
-		AddPart(nif, "Flares", MakeFlares(), "textures\\ChestGlow\\SeamFlare.dds", color);
+		AddPart(nif, "Band", MakeBand(), Tex("SeamBand", tier), color);
+		AddPart(nif, "Flares", MakeFlares(), Tex("SeamFlare", tier), color);
 
 		return Save(nif, path);
 	}
@@ -227,15 +233,15 @@ int main(int argc, char** argv)
 	const std::string dir = argc > 1 ? argv[1] : ".";
 	bool ok = true;
 	// One file per tier, with different starting colors (the plugin recolors them anyway).
-	ok &= Build(dir + "/SeamLegendary.nif", Color4(1.0f, 0.78f, 0.0f, 1.0f));
-	ok &= Build(dir + "/SeamEpic.nif", Color4(0.67f, 0.24f, 1.0f, 1.0f));
-	ok &= Build(dir + "/SeamCommon.nif", Color4(0.24f, 0.86f, 0.31f, 1.0f));
-	ok &= BuildRay(dir + "/SeamRayLegendary.nif", Color4(1.0f, 0.78f, 0.0f, 1.0f));
-	ok &= BuildRay(dir + "/SeamRayEpic.nif", Color4(0.67f, 0.24f, 1.0f, 1.0f));
-	ok &= BuildRay(dir + "/SeamRayCommon.nif", Color4(0.24f, 0.86f, 0.31f, 1.0f));
-	ok &= BuildRing(dir + "/SeamRingLegendary.nif", Color4(1.0f, 0.78f, 0.0f, 1.0f));
-	ok &= BuildRing(dir + "/SeamRingEpic.nif", Color4(0.67f, 0.24f, 1.0f, 1.0f));
-	ok &= BuildRing(dir + "/SeamRingCommon.nif", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	ok &= Build(dir + "/SeamLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= Build(dir + "/SeamEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= Build(dir + "/SeamCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	ok &= BuildRay(dir + "/SeamRayLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= BuildRay(dir + "/SeamRayEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= BuildRay(dir + "/SeamRayCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	ok &= BuildRing(dir + "/SeamRingLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= BuildRing(dir + "/SeamRingEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= BuildRing(dir + "/SeamRingCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
 	std::printf(ok ? "Saved 9 models.\n" : "FAILED to save.\n");
 	return ok ? 0 : 1;
 }
