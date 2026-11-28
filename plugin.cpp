@@ -125,6 +125,14 @@ namespace
     std::map<std::string, Shape> g_modelShapes;
     std::map<std::string, float> g_modelFrameBottom;  // front frame: bottom edge per model (0..1)
     std::set<std::string>        g_modelFlipFront;    // models whose front is on the +Y side
+    std::map<std::string, float> g_modelSize;         // glow line size per model (1 = the model's full outline)
+
+    float SizeFor(const std::string& a_model)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        auto             it = g_modelSize.find(a_model);
+        return it != g_modelSize.end() ? it->second : 1.0f;
+    }
 
     float FrameBottomFor(const std::string& a_model)
     {
@@ -279,8 +287,14 @@ namespace
             g_modelShapes.clear();
             g_modelFrameBottom.clear();
             g_modelFlipFront.clear();
+            g_modelSize.clear();
             for (auto& [key, value] : values) {
-                if (key.rfind("framebottom:", 0) == 0) {
+                if (key.rfind("size:", 0) == 0) {
+                    try {
+                        g_modelSize[key.substr(5)] = std::clamp(std::stof(value), 0.2f, 2.0f);
+                    } catch (...) {
+                    }
+                } else if (key.rfind("framebottom:", 0) == 0) {
                     try {
                         g_modelFrameBottom[key.substr(12)] = std::clamp(std::stof(value), 0.0f, 1.0f);
                     } catch (...) {
@@ -403,6 +417,10 @@ namespace
             }
             for (auto& model : g_modelFlipFront) {
                 file << "FlipFront:" << model << " = true\n";
+            }
+            file << "; Glow line size per model (1 = the model's full outline; for front frames, the width).\n";
+            for (auto& [model, size] : g_modelSize) {
+                file << "Size:" << model << " = " << size << "\n";
             }
         }
         Log("Settings saved to ChestGlow.ini.");
@@ -1179,6 +1197,22 @@ namespace
         const std::string modelPath = GetModelPath(a_chest);
         const float       frontSign = FlipFrontFor(modelPath) ? 1.0f : -1.0f;  // which side is the front
 
+        // Your size for this chest type: shrinks or grows the outline around its center.
+        // (Front frames only change width, so they stay on the front face.)
+        const float frontFace = frontSign < 0.0f ? minY : maxY;
+        {
+            const float size = SizeFor(modelPath);
+            auto        resize = [size](float& a_low, float& a_high) {
+                const float center = (a_low + a_high) * 0.5f, half = (a_high - a_low) * 0.5f * size;
+                a_low = center - half;
+                a_high = center + half;
+            };
+            resize(minX, maxX);
+            if (!front) {
+                resize(minY, maxY);
+            }
+        }
+
         // 'holder' sits at the seam. The light (if any) goes here.
         auto* holder = RE::NiNode::Create(32);  // room for the glow, the rays and the light
         if (!holder) {
@@ -1194,7 +1228,7 @@ namespace
         constexpr float margin = 0.6f;  // sit just outside the chest's surface
         constexpr float pi = 3.14159265f;
         // Front frame: the front face's position (relative to the center).
-        const float frontY = (frontSign < 0.0f ? minY : maxY) - (minY + maxY) * 0.5f + frontSign * margin;
+        const float frontY = frontFace - (minY + maxY) * 0.5f + frontSign * margin;
 
         if (front) {
             // A rectangle on the front: top and bottom lines stretched to the width,
@@ -2026,6 +2060,15 @@ namespace
             }
             // Front frame options.
             const Shape effective = shape == Shape::kAuto ? info.autoShape : shape;
+            if (effective != Shape::kWhole && effective != Shape::kOff) {
+                float size = SizeFor(info.model);
+                const char* label = effective == Shape::kFront ? "Frame width (1 = full width)" : "Glow line size (1 = full outline)";
+                if (g_sliderFloat(label, &size, 0.2f, 2.0f, "%.2f", 0)) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    g_modelSize[info.model] = size;
+                    changed = true;
+                }
+            }
             if (shape == Shape::kAuto) {
                 Text("(Auto means: %s)", ShapeName(info.autoShape));
             }
