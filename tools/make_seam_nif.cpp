@@ -11,6 +11,9 @@
 // SeamRing<Tier>.nif is a round band (a 1-wide circle) for barrels and other
 // round containers, also stretched to the container's size by the plugin.
 //
+// SeamLine<Tier>.nif is one straight glowing line, 1 unit long. The plugin builds
+// the front frame for cabinets from four of these (stretched and turned).
+//
 // SeamRay<Tier>.nif is ONE light ray in normal game units. The plugin places
 // several copies along the seam and makes them sway ("dance") separately.
 
@@ -131,6 +134,15 @@ namespace
 		return m;
 	}
 
+	// One straight line, 1 unit long along X, facing -Y.
+	Mesh MakeLine()
+	{
+		Mesh        m;
+		const float h = BAND_HEIGHT * 0.5f;
+		m.Quad({ -0.5f, 0.0f, -h }, { 0.5f, 0.0f, -h }, { 0.5f, 0.0f, h }, { -0.5f, 0.0f, h });
+		return m;
+	}
+
 	Mesh MakeFlares()
 	{
 		Mesh m;
@@ -215,6 +227,15 @@ namespace
 		return Save(nif, path);
 	}
 
+	bool BuildLine(const std::string& path, const std::string& tier, Color4 color)
+	{
+		NifFile nif;
+		nif.Create(NiVersion::getSSE());
+		nif.GetRootNode()->name.get() = "ChestGlowSeamLine";
+		AddPart(nif, "Line", MakeLine(), Tex("SeamBand", tier), color);
+		return Save(nif, path);
+	}
+
 	bool Build(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
@@ -242,6 +263,9 @@ int main(int argc, char** argv)
 	ok &= BuildRing(dir + "/SeamRingLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
 	ok &= BuildRing(dir + "/SeamRingEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
 	ok &= BuildRing(dir + "/SeamRingCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
-	std::printf(ok ? "Saved 9 models.\n" : "FAILED to save.\n");
+	ok &= BuildLine(dir + "/SeamLineLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= BuildLine(dir + "/SeamLineEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= BuildLine(dir + "/SeamLineCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	std::printf(ok ? "Saved 12 models.\n" : "FAILED to save.\n");
 	return ok ? 0 : 1;
 }

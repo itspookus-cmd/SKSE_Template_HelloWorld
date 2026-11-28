@@ -119,9 +119,25 @@ namespace
         kBox,    // glowing line around a box
         kRound,  // glowing line around a circle
         kWhole,  // the whole container glows
-        kOff     // no glow for this kind of container
+        kOff,    // no glow for this kind of container
+        kFront   // a glowing rectangle on the front only (cabinets, dressers...)
     };
     std::map<std::string, Shape> g_modelShapes;
+    std::map<std::string, float> g_modelFrameBottom;  // front frame: bottom edge per model (0..1)
+    std::set<std::string>        g_modelFlipFront;    // models whose front is on the +Y side
+
+    float FrameBottomFor(const std::string& a_model)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        auto             it = g_modelFrameBottom.find(a_model);
+        return it != g_modelFrameBottom.end() ? it->second : 0.05f;
+    }
+
+    bool FlipFrontFor(const std::string& a_model)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        return g_modelFlipFront.contains(a_model);
+    }
 
     const char* ShapeName(Shape a_shape)
     {
@@ -134,6 +150,8 @@ namespace
             return "whole";
         case Shape::kOff:
             return "off";
+        case Shape::kFront:
+            return "front";
         default:
             return "auto";
         }
@@ -259,11 +277,23 @@ namespace
             std::scoped_lock guard(g_seamTableLock);
             g_modelSeamHeights.clear();
             g_modelShapes.clear();
+            g_modelFrameBottom.clear();
+            g_modelFlipFront.clear();
             for (auto& [key, value] : values) {
-                if (key.rfind("shape:", 0) == 0) {
+                if (key.rfind("framebottom:", 0) == 0) {
+                    try {
+                        g_modelFrameBottom[key.substr(12)] = std::clamp(std::stof(value), 0.0f, 1.0f);
+                    } catch (...) {
+                    }
+                } else if (key.rfind("flipfront:", 0) == 0) {
+                    const std::string v = ToLower(value);
+                    if (v == "true" || v == "1" || v == "yes") {
+                        g_modelFlipFront.insert(key.substr(10));
+                    }
+                } else if (key.rfind("shape:", 0) == 0) {
                     const std::string v = ToLower(value);
                     const Shape shape = v == "box" ? Shape::kBox : v == "round" ? Shape::kRound : v == "whole" ? Shape::kWhole :
-                                        v == "off" ? Shape::kOff : Shape::kAuto;
+                                        v == "off" ? Shape::kOff : v == "front" ? Shape::kFront : Shape::kAuto;
                     if (shape != Shape::kAuto) {
                         g_modelShapes[key.substr(6)] = shape;
                     }
@@ -362,9 +392,17 @@ namespace
             for (auto& [model, height] : g_modelSeamHeights) {
                 file << model << " = " << height << "\n";
             }
-            file << "; Your glow shape per chest model: box, round, whole (whole container glows) or off.\n";
+            file << "; Your glow shape per chest model: box, round, front (a frame on the front only),\n"
+                 << "; whole (the whole container glows) or off.\n";
             for (auto& [model, shape] : g_modelShapes) {
                 file << "Shape:" << model << " = " << ShapeName(shape) << "\n";
+            }
+            file << "; Front frame: where its bottom edge is (0..1), and models whose front is on the other side.\n";
+            for (auto& [model, bottom] : g_modelFrameBottom) {
+                file << "FrameBottom:" << model << " = " << bottom << "\n";
+            }
+            for (auto& model : g_modelFlipFront) {
+                file << "FlipFront:" << model << " = true\n";
             }
         }
         Log("Settings saved to ChestGlow.ini.");
@@ -773,6 +811,13 @@ namespace
     RE::NiPointer<RE::NiNode> g_rayTemplates[TIER_COUNT];
     RE::NiPointer<RE::NiNode> g_ringTemplates[TIER_COUNT];
     bool                      g_ringModelMissing = false;
+    const char* LINE_MODELS[TIER_COUNT] = {
+        "ChestGlow\\SeamLineLegendary.nif",
+        "ChestGlow\\SeamLineEpic.nif",
+        "ChestGlow\\SeamLineCommon.nif",
+    };
+    RE::NiPointer<RE::NiNode> g_lineTemplates[TIER_COUNT];
+    bool                      g_lineModelMissing = false;
     bool                      g_seamModelMissing = false;
     bool                      g_rayModelMissing = false;
 
@@ -840,6 +885,22 @@ namespace
             Log(std::string("Loaded ring model ") + RING_MODELS[a_tier]);
         }
         return g_ringTemplates[a_tier].get();
+    }
+
+    RE::NiNode* GetLineTemplate(int a_tier)
+    {
+        if (!g_lineTemplates[a_tier] && !g_lineModelMissing) {
+            auto* model = LoadModel(LINE_MODELS[a_tier]);
+            if (!model) {
+                g_lineModelMissing = true;
+                Log(std::string("ERROR: could not load meshes\\") + LINE_MODELS[a_tier] + ". Cabinets will use the box glow.");
+                return nullptr;
+            }
+            g_lineTemplates[a_tier].reset(model);
+            model->DecRefCount();
+            Log(std::string("Loaded line model ") + LINE_MODELS[a_tier]);
+        }
+        return g_lineTemplates[a_tier].get();
     }
 
     RE::NiNode* GetRayTemplate(int a_tier)
@@ -1024,9 +1085,12 @@ namespace
         return g_settings.seamHeight;
     }
 
+    Shape AutoShape(RE::TESObjectREFR* a_chest, float a_width, float a_depth);
+
     // What the menu shows about the chest you last pointed at.
     struct LookedAtChest
     {
+        Shape       autoShape = Shape::kBox;  // what "Auto" means for this model
         bool        valid = false;
         std::string name;
         std::string model;
@@ -1052,12 +1116,14 @@ namespace
         info.model = GetModelPath(a_chest);
         info.detected = DetectLidSeam(info.model, root, bounds.boundMin.z, bounds.boundMax.z);
         info.inUse = SeamHeightFor(a_chest, root, bounds.boundMin.z, bounds.boundMax.z, &info.source);
+        info.autoShape = AutoShape(a_chest, bounds.boundMax.x - bounds.boundMin.x, bounds.boundMax.y - bounds.boundMin.y);
         std::scoped_lock guard(g_lookedAtLock);
         g_lookedAt = info;
     }
 
-    // Barrels, urns, sacks and the like get a round glow instead of a box.
-    bool IsRoundContainer(RE::TESObjectREFR* a_chest, float a_width, float a_depth)
+    // The glow shape a container gets on "Auto": round for barrels, urns and sacks,
+    // a front frame for cabinets and dressers, a box line for chests.
+    Shape AutoShape(RE::TESObjectREFR* a_chest, float a_width, float a_depth)
     {
         const std::string model = GetModelPath(a_chest);
         auto has = [&](std::initializer_list<const char*> a_words) {
@@ -1069,15 +1135,17 @@ namespace
             return false;
         };
         if (has({ "barrel", "urn", "sack", "basket", "keg", "pot", "jar", "bucket", "beehive", "cauldron", "vase" })) {
-            return true;
+            return Shape::kRound;
         }
-        if (has({ "chest", "table", "dresser", "wardrobe", "cupboard", "safe", "crate", "box", "cabinet", "drawer",
-                "desk", "shelf", "satchel", "knapsack", "coffin", "sarcophag" })) {
-            return false;
+        if (has({ "dresser", "wardrobe", "cupboard", "cabinet", "drawer", "desk", "endtable", "nightstand", "shelf" })) {
+            return Shape::kFront;
+        }
+        if (has({ "chest", "table", "safe", "crate", "box", "satchel", "knapsack", "coffin", "sarcophag" })) {
+            return Shape::kBox;
         }
         // Unknown model: a nearly square footprint is probably round.
         const float small = std::min(a_width, a_depth), large = std::max(a_width, a_depth);
-        return large > 0.0f && small / large > 0.9f;
+        return large > 0.0f && small / large > 0.9f ? Shape::kRound : Shape::kBox;
     }
 
     // Adds the seam glow (and, if turned on, a real light) to a chest. Returns false if
@@ -1100,14 +1168,16 @@ namespace
             minX = -30.0f, maxX = 30.0f, minY = -16.0f, maxY = 16.0f, minZ = 0.0f, maxZ = 34.0f;  // unknown: a normal chest
         }
 
-        // Round containers (barrels...) get the round band; everything else the box band.
-        const bool wantRound = a_shape == Shape::kRound ||
-                               (a_shape == Shape::kAuto && IsRoundContainer(a_chest, maxX - minX, maxY - minY));
-        const bool round = wantRound && GetRingTemplate(a_tier);
-        auto* seamTemplate = round ? GetRingTemplate(a_tier) : GetSeamTemplate(a_tier);
+        // Which shape: round band (barrels...), front frame (cabinets...) or box band (chests).
+        const Shape shape = a_shape == Shape::kAuto ? AutoShape(a_chest, maxX - minX, maxY - minY) : a_shape;
+        const bool  front = shape == Shape::kFront && GetLineTemplate(a_tier);
+        const bool  round = !front && shape == Shape::kRound && GetRingTemplate(a_tier);
+        auto*       seamTemplate = front ? GetLineTemplate(a_tier) : round ? GetRingTemplate(a_tier) : GetSeamTemplate(a_tier);
         if (!seamTemplate) {
             return false;
         }
+        const std::string modelPath = GetModelPath(a_chest);
+        const float       frontSign = FlipFrontFor(modelPath) ? 1.0f : -1.0f;  // which side is the front
 
         // 'holder' sits at the seam. The light (if any) goes here.
         auto* holder = RE::NiNode::Create(32);  // room for the glow, the rays and the light
@@ -1117,15 +1187,49 @@ namespace
         holder->name = "ChestGlowSeam";
         holder->local.translate.x = (minX + maxX) * 0.5f;
         holder->local.translate.y = (minY + maxY) * 0.5f;
-        holder->local.translate.z = minZ + (maxZ - minZ) * SeamHeightFor(a_chest, model, minZ, maxZ);
+        const float topFraction = SeamHeightFor(a_chest, model, minZ, maxZ);
+        holder->local.translate.z = minZ + (maxZ - minZ) * topFraction;
 
         SeamLight entry;
         constexpr float margin = 0.6f;  // sit just outside the chest's surface
+        constexpr float pi = 3.14159265f;
+        // Front frame: the front face's position (relative to the center).
+        const float frontY = (frontSign < 0.0f ? minY : maxY) - (minY + maxY) * 0.5f + frontSign * margin;
+
+        if (front) {
+            // A rectangle on the front: top and bottom lines stretched to the width,
+            // left and right lines turned upright and stretched to the frame's height.
+            const float bottomFraction = std::min(FrameBottomFor(modelPath), topFraction - 0.02f);
+            const float frameHeight = std::max(2.0f, (topFraction - bottomFraction) * (maxZ - minZ));
+            const float width = (maxX - minX) + 2.0f * margin;
+            RE::NiMatrix3 across;
+            across.entry[0][0] = width;
+            RE::NiMatrix3 upright;
+            upright.entry[2][2] = frameHeight;
+            upright = upright * RotY(pi * 0.5f);
+            auto addLine = [&](float a_x, float a_z, const RE::NiMatrix3& a_rotate) {
+                auto* node = RE::NiNode::Create(1);
+                auto* line = CloneModel(seamTemplate);
+                if (!node || !line) {
+                    return;
+                }
+                node->name = "ChestGlowFrameLine";
+                node->local.translate = { a_x, frontY, a_z };
+                node->local.rotate = a_rotate;
+                ColorSeamModel(line, g_settings.tiers[a_tier].color, &entry.materials);
+                node->AttachChild(line, true);
+                holder->AttachChild(node, true);
+            };
+            addLine(0.0f, 0.0f, across);                                // top
+            addLine(0.0f, -frameHeight, across);                       // bottom
+            addLine(-width * 0.5f, -frameHeight * 0.5f, upright);      // left
+            addLine(width * 0.5f, -frameHeight * 0.5f, upright);       // right
+        }
 
         // 'stretch' stretches the 1x1 seam model to the chest's width and depth
         // (heights stay in normal units, so the glow line keeps the same thickness).
-        auto* stretch = RE::NiNode::Create(1);
-        auto* glow = CloneModel(seamTemplate);
+        auto* stretch = front ? nullptr : RE::NiNode::Create(1);
+        auto* glow = front ? nullptr : CloneModel(seamTemplate);
         if (stretch && glow) {
             stretch->name = "ChestGlowSeamStretch";
             stretch->local.rotate.entry[0][0] = (maxX - minX) + 2.0f * margin;
@@ -1138,7 +1242,6 @@ namespace
 
         // Light rays: separate copies placed around the glow, so each can move on its own.
         if (auto* rayTemplate = GetRayTemplate(a_tier)) {
-            constexpr float pi = 3.14159265f;
             const float     halfX = (maxX - minX) * 0.5f + margin + 0.3f;
             const float     halfY = (maxY - minY) * 0.5f + margin + 0.3f;
             const float     seed = static_cast<float>(a_chest->GetFormID() % 997);
@@ -1151,7 +1254,16 @@ namespace
             };
             std::vector<Spot> spots;
 
-            if (round) {
+            if (front) {
+                // Along the top edge of the front frame, fanning out toward the ends.
+                const float half = (maxX - minX) * 0.5f + margin;
+                const int   count = std::clamp(static_cast<int>(std::lround(half * 2.0f / 11.0f)), 2, 7);
+                for (int i = 0; i < count; ++i) {
+                    const float along = -half + (i + 0.5f) * (2.0f * half / count);
+                    spots.push_back({ along, frontY + frontSign * 0.3f, frontSign < 0.0f ? 0.0f : pi,
+                        along / half * 0.35f * -frontSign });
+                }
+            } else if (round) {
                 // Evenly around the ellipse, each ray facing straight out.
                 const float around = pi * (halfX + halfY);  // roughly the distance around
                 const int   count = std::clamp(static_cast<int>(std::lround(around / 11.0f)), 6, 14);
@@ -1286,10 +1398,28 @@ namespace
         }).detach();
     }
 
+    // Merchants' hidden stock chests (often under the floor or inside other furniture).
+    std::unordered_set<RE::FormID> g_merchantChests;
+
+    void FindMerchantChests()
+    {
+        if (auto* dataHandler = RE::TESDataHandler::GetSingleton()) {
+            for (auto* faction : dataHandler->GetFormArray<RE::TESFaction>()) {
+                if (faction && faction->vendorData.merchantContainer) {
+                    g_merchantChests.insert(faction->vendorData.merchantContainer->GetFormID());
+                }
+            }
+        }
+        Log("Skipping " + std::to_string(g_merchantChests.size()) + " merchant stock chest(s).");
+    }
+
     bool IsChest(RE::TESObjectREFR* a_ref)
     {
         if (!a_ref || a_ref->IsDisabled() || a_ref->IsMarkedForDeletion()) {
             return false;
+        }
+        if (g_merchantChests.contains(a_ref->GetFormID())) {
+            return false;  // a merchant's hidden stock
         }
         auto* base = a_ref->GetBaseObject();
         return base && base->Is(RE::FormType::Container);
@@ -1879,7 +2009,7 @@ namespace
                 const char* label;
                 Shape       shape;
             } choices[] = { { "Auto", Shape::kAuto }, { "Box line", Shape::kBox }, { "Round line", Shape::kRound },
-                { "Whole glow", Shape::kWhole }, { "No glow", Shape::kOff } };
+                { "Front frame", Shape::kFront }, { "Whole glow", Shape::kWhole }, { "No glow", Shape::kOff } };
             for (std::size_t i = 0; i < std::size(choices); ++i) {
                 if (i > 0) {
                     g_sameLine(0.0f, -1.0f);
@@ -1890,6 +2020,30 @@ namespace
                         g_modelShapes.erase(info.model);
                     } else {
                         g_modelShapes[info.model] = choices[i].shape;
+                    }
+                    changed = true;
+                }
+            }
+            // Front frame options.
+            const Shape effective = shape == Shape::kAuto ? info.autoShape : shape;
+            if (shape == Shape::kAuto) {
+                Text("(Auto means: %s)", ShapeName(info.autoShape));
+            }
+            if (effective == Shape::kFront) {
+                Text("Front frame: its top is the seam height above.");
+                float bottom = FrameBottomFor(info.model);
+                if (g_sliderFloat("Frame bottom (0 = bottom, 1 = top)", &bottom, 0.0f, 1.0f, "%.2f", 0)) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    g_modelFrameBottom[info.model] = bottom;
+                    changed = true;
+                }
+                bool flip = FlipFrontFor(info.model);
+                if (g_checkbox("The front is on the other side", &flip)) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    if (flip) {
+                        g_modelFlipFront.insert(info.model);
+                    } else {
+                        g_modelFlipFront.erase(info.model);
                     }
                     changed = true;
                 }
@@ -2066,6 +2220,7 @@ namespace
         if (auto* crosshair = SKSE::GetCrosshairRefEventSource()) {
             crosshair->AddEventSink(&g_crosshairListener);
         }
+        FindMerchantChests();
         StartScanner();
         StartAnimator();
         Log("Chest Glow is running.");
