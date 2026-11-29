@@ -1355,8 +1355,9 @@ namespace
             return Shape::kBox;
         }
         // Unknown model: a nearly square footprint is probably round.
-        const float small = std::min(a_width, a_depth), large = std::max(a_width, a_depth);
-        return large > 0.0f && small / large > 0.9f ? Shape::kRound : Shape::kBox;
+        // (Not named "small": the Windows headers turn that word into "char".)
+        const float shorter = std::min(a_width, a_depth), longer = std::max(a_width, a_depth);
+        return longer > 0.0f && shorter / longer > 0.9f ? Shape::kRound : Shape::kBox;
     }
 
     // Adds the seam glow (and, if turned on, a real light) to a chest. Returns false if
