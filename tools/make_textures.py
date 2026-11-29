@@ -73,6 +73,13 @@ def aurora(w=256, h=256, seed=1, start=0.0, peak=0.12, reach=0.75, strength=0.75
     return np.clip(alpha, 0, 1)
 
 
+def pool(size=128):
+    """A soft round pool of light for the floor: bright in the middle, fading smoothly out."""
+    c = (np.arange(size) + 0.5) / size - 0.5
+    r = np.sqrt(c[None, :] ** 2 + c[:, None] ** 2) / 0.5   # 0 in the middle, 1 at the edge
+    return np.clip(0.85 * np.exp(-(r / 0.5) ** 2) * (1 - smoothstep(0.75, 1.0, r)), 0, 1)
+
+
 def mip_chain(alpha):
     levels = [alpha]
     while min(levels[-1].shape) > 1:
@@ -126,4 +133,5 @@ if __name__ == "__main__":
         # Aurora: main curtain, and a fainter accent layer that starts higher up.
         write_dds(out / f"AuroraCurtain{tier}.dds", aurora(seed=1))
         write_dds(out / f"AuroraAccent{tier}.dds", aurora(seed=7, start=0.25, peak=0.2, reach=0.6, strength=0.55))
-    print(f"Saved {5 * len(tiers)} textures to", out)
+        write_dds(out / f"FloorPool{tier}.dds", pool())
+    print(f"Saved {6 * len(tiers)} textures to", out)

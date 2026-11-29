@@ -81,22 +81,29 @@ namespace
         };
         bool artifactsAreLegendary = true;  // Daedric artifacts always count as Legendary
 
-        bool  seamLight = true;           // true = glowing seam with rays, false = whole chest glows
-        float seamGlowStrength = 2.0f;    // how bright the seam glow and rays are
+        bool  seamLight = true;           // the glowing seam line with rays or curtains
+        bool  wholeGlow = false;          // the whole container glows (can be on together with the seam)
+        float seamGlowStrength = 0.5f;    // how bright the seam glow and rays are
         bool  seamPulse = true;           // fade the seam glow up and down
-        float pulseTime = 4.0f;           // seconds to fade from off to full (and back)
+        float pulseTime = 6.0f;           // seconds to fade from off to full (and back)
         bool  raysDance = true;           // rays sway and stretch on their own
         bool  auroraRays = true;          // soft aurora curtains instead of separate rays
-        bool  auroraAccent = true;        // a second, higher aurora layer in a shifted color
+        bool  auroraAccent = false;       // a second, higher aurora layer in a shifted color
         float danceSpeed = 1.0f;          // how fast the rays move
-        float danceAmount = 1.0f;         // how far the rays move
+        float danceAmount = 1.5f;         // how far the rays move
         bool  lightSurroundings = true;   // also shine real light onto the floor and walls
-        float lightRadius = 200.0f;       // how far that light reaches (game units)
-        float lightBrightness = 1.5f;     // how bright that light is
+        float lightRadius = 100.0f;       // how far that light reaches (game units)
+        float lightBrightness = 2.0f;     // how bright that light is
+        float lightHeight = 0.0f;         // raise the light (toward the walls) or lower it (toward the floor)
+        bool  lightPulse = true;          // the light fades with the glow's pulse
+        bool  floorGlow = false;          // a soft pool of light painted on the floor (floor only)
+        float floorGlowSize = 1.6f;       // pool size compared to the container
+        float floorGlowStrength = 0.6f;   // pool brightness
         float seamHeight = 0.78f;       // where the seam is, as a share of the chest's height (0 = bottom, 1 = top)
 
         float     glowStrength = 1.0f;                  // 0.0 (faint) to 1.0 (strong)
         float     pulseSpeed = 1.0f;                    // how fast the glow breathes; 0 = steady
+        bool      wholePulse = true;                    // whole-chest glow pulses (off = steady)
 
         bool showConsoleMessages = false;  // print to the ~ console when a chest glows
         bool detailedLog = false;          // write every chest check to ChestGlow.log
@@ -285,9 +292,19 @@ namespace
             tier.color = getColor((key + "color").c_str(), tier.color);
         }
         g_settings.artifactsAreLegendary = getBool("artifactsarelegendary", g_settings.artifactsAreLegendary);
-        if (auto it = values.find("glowstyle"); it != values.end()) {
-            g_settings.seamLight = ToLower(it->second) != "whole";
+        if (auto it = values.find("glowstyle"); it != values.end()) {  // older setting
+            const std::string style = ToLower(it->second);
+            g_settings.seamLight = style != "whole";
+            g_settings.wholeGlow = style == "whole" || style == "both";
         }
+        g_settings.seamLight = getBool("seamglow", g_settings.seamLight);
+        g_settings.wholeGlow = getBool("wholeglow", g_settings.wholeGlow);
+        g_settings.wholePulse = getBool("wholeglowpulse", g_settings.wholePulse);
+        g_settings.lightHeight = std::clamp(getFloat("lightheight", g_settings.lightHeight), -60.0f, 200.0f);
+        g_settings.lightPulse = getBool("lightpulse", g_settings.lightPulse);
+        g_settings.floorGlow = getBool("floorglow", g_settings.floorGlow);
+        g_settings.floorGlowSize = std::clamp(getFloat("floorglowsize", g_settings.floorGlowSize), 0.3f, 5.0f);
+        g_settings.floorGlowStrength = std::clamp(getFloat("floorglowstrength", g_settings.floorGlowStrength), 0.05f, 5.0f);
         g_settings.seamGlowStrength = std::clamp(getFloat("seamglowstrength", g_settings.seamGlowStrength), 0.1f, 10.0f);
         g_settings.lightSurroundings = getBool("lightsurroundings", g_settings.lightSurroundings);
         g_settings.seamPulse = getBool("seampulse", g_settings.seamPulse);
@@ -428,8 +445,10 @@ namespace
              << "; Daedric artifacts always count as Legendary, whatever their value.\n"
              << "ArtifactsAreLegendary = " << b(g_settings.artifactsAreLegendary) << "\n\n"
              << "[Glow]\n"
-             << "; Seam = glowing line and rays from the chest's lid seam. Whole = the whole chest glows.\n"
-             << "GlowStyle = " << (g_settings.seamLight ? "Seam" : "Whole") << "\n"
+             << "; SeamGlow = glowing line and rays at the lid seam. WholeGlow = the whole container glows.\n"
+             << "; Either, both or neither.\n"
+             << "SeamGlow = " << b(g_settings.seamLight) << "\n"
+             << "WholeGlow = " << b(g_settings.wholeGlow) << "\n"
              << "; How bright the seam glow and rays are.\n"
              << "SeamGlowStrength = " << g_settings.seamGlowStrength << "\n"
              << "; Fade the seam glow from off to full and back. PulseTime = seconds for one fade.\n"
@@ -443,16 +462,25 @@ namespace
              << "; AuroraAccent adds a fainter, higher layer in a shifted color (pink above purple, teal above green).\n"
              << "AuroraRays = " << b(g_settings.auroraRays) << "\n"
              << "AuroraAccent = " << b(g_settings.auroraAccent) << "\n"
-             << "; Also shine real colored light onto the floor and walls around the chest.\n"
+             << "; Real colored light around the container. It lights walls and floor alike; raise\n"
+             << "; LightHeight (game units) to light the walls more and the floor less.\n"
              << "LightSurroundings = " << b(g_settings.lightSurroundings) << "\n"
              << "; That light: how far it reaches (about 70 = 1 meter) and how bright it is.\n"
              << "LightRadius = " << g_settings.lightRadius << "\n"
              << "LightBrightness = " << g_settings.lightBrightness << "\n"
+             << "LightHeight = " << g_settings.lightHeight << "\n"
+             << "; The light fades with the glow's pulse (same PulseTime).\n"
+             << "LightPulse = " << b(g_settings.lightPulse) << "\n"
+             << "; A soft pool of colored light on the floor under the container (floor only).\n"
+             << "FloorGlow = " << b(g_settings.floorGlow) << "\n"
+             << "FloorGlowSize = " << g_settings.floorGlowSize << "\n"
+             << "FloorGlowStrength = " << g_settings.floorGlowStrength << "\n"
              << "; Where the seam is, as a share of the chest's height (0 = bottom, 1 = top).\n"
              << "SeamHeight = " << g_settings.seamHeight << "\n"
              << "; Whole-chest glow: how bright the glow is, from 0.0 (faint) to 1.0 (strong).\n"
              << "GlowStrength = " << g_settings.glowStrength << "\n"
-             << "; How fast the glow gently pulses. 0 = steady glow.\n"
+             << "; Whether the whole-container glow pulses, and how fast.\n"
+             << "WholeGlowPulse = " << b(g_settings.wholePulse) << "\n"
              << "PulseSpeed = " << g_settings.pulseSpeed << "\n"
              << "; Leave empty for the automatic pick, or paste a texture name from ChestGlow.log.\n"
              << "GlowTexture = " << g_settings.glowTexture << "\n\n"
@@ -679,7 +707,8 @@ namespace
 
         // Fade in quickly, then stay on (persistent) with a gentle pulse.
         const float strength = g_settings.glowStrength;
-        const float pulse = g_settings.pulseSpeed > 0.0f ? strength * 0.3f : 0.0f;
+        const bool  pulsing = g_settings.wholePulse && g_settings.pulseSpeed > 0.0f;
+        const float pulse = pulsing ? strength * 0.3f : 0.0f;
 
         d.fillTextureEffectAlphaFadeInTime = 0.5f;
         d.fillTextureEffectFullAlphaTime = 0.0f;
@@ -1028,6 +1057,27 @@ namespace
         return g_rayTemplates[a_tier].get();
     }
 
+    // ---- Floor glow: a soft pool of light on the floor ----
+    RE::NiPointer<RE::NiNode> g_poolTemplates[TIER_COUNT];
+    bool                      g_poolModelMissing = false;
+
+    RE::NiNode* GetPoolTemplate(int a_tier)
+    {
+        static const char* paths[TIER_COUNT] = { "ChestGlow\\FloorPoolLegendary.nif", "ChestGlow\\FloorPoolEpic.nif",
+            "ChestGlow\\FloorPoolCommon.nif" };
+        if (!g_poolTemplates[a_tier] && !g_poolModelMissing) {
+            auto* model = LoadModel(paths[a_tier]);
+            if (!model) {
+                g_poolModelMissing = true;
+                Log(std::string("ERROR: could not load meshes\\") + paths[a_tier] + ". No floor glow.");
+                return nullptr;
+            }
+            g_poolTemplates[a_tier].reset(model);
+            model->DecRefCount();
+        }
+        return g_poolTemplates[a_tier].get();
+    }
+
     // ---- Aurora curtain panels: 3 variants per tier, plus the accent layer ----
     std::unordered_map<std::string, RE::NiPointer<RE::NiNode>> g_auroraTemplates;
     bool                                                       g_auroraModelMissing = false;
@@ -1135,6 +1185,14 @@ namespace
         auto& local = a_ray.node->local;
         local.rotate = RotZ(a_ray.yaw) * RotX(a_ray.tilt) * RotY(a_ray.lean + sway);
         local.scale = std::max(0.1f, a_ray.height * stretch);
+    }
+
+    // A smooth wave from 0 (off) to 1 (full) and back, PulseTime seconds each way.
+    float PulseWave(float a_time)
+    {
+        constexpr float pi = 3.14159265f;
+        const float     cycle = 2.0f * g_settings.pulseTime;
+        return 0.5f - 0.5f * std::cos(2.0f * pi * std::fmod(a_time, cycle) / cycle);
     }
 
     // Glow brightness for time a_time: a smooth fade from off to full and back.
@@ -1321,7 +1379,10 @@ namespace
 
     // Adds the seam glow (and, if turned on, a real light) to a chest. Returns false if
     // the seam model isn't available, so the caller can fall back to the whole-chest glow.
-    bool AddSeamLight(RE::TESObjectREFR* a_chest, int a_tier, Shape a_shape)
+    // a_withSeam = build the seam line and rays/curtains. The real light and the floor glow
+    // are added too when they're switched on. Returns false only if the seam was wanted but
+    // its models are missing (the caller then uses the whole-chest glow instead).
+    bool AddSeamLight(RE::TESObjectREFR* a_chest, int a_tier, Shape a_shape, bool a_withSeam)
     {
         auto* model = a_chest->Get3D();
         auto* root = model ? model->AsNode() : nullptr;
@@ -1338,13 +1399,16 @@ namespace
         if (maxX <= minX || maxY <= minY || maxZ <= minZ) {
             minX = -30.0f, maxX = 30.0f, minY = -16.0f, maxY = 16.0f, minZ = 0.0f, maxZ = 34.0f;  // unknown: a normal chest
         }
+        // The container's full footprint, for the floor glow.
+        const float footCenterX = (minX + maxX) * 0.5f, footCenterY = (minY + maxY) * 0.5f;
+        const float footSize = std::max(maxX - minX, maxY - minY), floorZ = minZ;
 
         // Which shape: round band (barrels...), front frame (cabinets...) or box band (chests).
         const Shape shape = a_shape == Shape::kAuto ? AutoShape(a_chest, maxX - minX, maxY - minY) : a_shape;
         const bool  front = shape == Shape::kFront && GetLineTemplate(a_tier);
         const bool  round = !front && shape == Shape::kRound && GetRingTemplate(a_tier);
         auto*       seamTemplate = front ? GetLineTemplate(a_tier) : round ? GetRingTemplate(a_tier) : GetSeamTemplate(a_tier);
-        if (!seamTemplate) {
+        if (a_withSeam && !seamTemplate) {
             return false;
         }
         const std::string modelPath = GetModelPath(a_chest);
@@ -1415,7 +1479,7 @@ namespace
             holder->local.translate.z += offset[2];
         }
 
-        if (front) {
+        if (a_withSeam && front) {
             // A rectangle on the front: top and bottom lines stretched to the width,
             // left and right lines turned upright and stretched to the frame's height.
             float heightFraction = FrameHeightFor(modelPath);
@@ -1451,8 +1515,9 @@ namespace
 
         // 'stretch' stretches the 1x1 seam model to the chest's width and depth
         // (heights stay in normal units, so the glow line keeps the same thickness).
-        auto* stretch = front ? nullptr : RE::NiNode::Create(1);
-        auto* glow = front ? nullptr : CloneModel(seamTemplate);
+        const bool band = a_withSeam && !front;
+        auto*      stretch = band ? RE::NiNode::Create(1) : nullptr;
+        auto*      glow = band ? CloneModel(seamTemplate) : nullptr;
         if (stretch && glow) {
             stretch->name = "ChestGlowSeamStretch";
             stretch->local.rotate.entry[0][0] = (maxX - minX) + 2.0f * margin;
@@ -1467,7 +1532,7 @@ namespace
         const bool aurora = g_settings.auroraRays && GetAuroraTemplate(false, a_tier, 0);
         const float spacing = aurora ? 8.0f : 11.0f;  // aurora panels overlap into one curtain
         const int   most = aurora ? 10 : 7;
-        if (auto* rayTemplate = GetRayTemplate(a_tier)) {
+        if (auto* rayTemplate = a_withSeam ? GetRayTemplate(a_tier) : nullptr) {
             const float     halfX = (maxX - minX) * 0.5f + margin + 0.3f;
             const float     halfY = (maxY - minY) * 0.5f + margin + 0.3f;
             const float     seed = static_cast<float>(a_chest->GetFormID() % 997);
@@ -1577,9 +1642,35 @@ namespace
         RE::NiUpdateData update{};
         holder->Update(update);
 
+        // Floor glow: a soft pool on the floor, centered under the container.
+        if (g_settings.floorGlow) {
+            auto* poolTemplate = GetPoolTemplate(a_tier);
+            auto* node = poolTemplate ? RE::NiNode::Create(1) : nullptr;
+            auto* poolModel = node ? CloneModel(poolTemplate) : nullptr;
+            if (node && poolModel) {
+                node->name = "ChestGlowFloorPool";
+                node->local.translate = { footCenterX - holder->local.translate.x, footCenterY - holder->local.translate.y,
+                    floorZ + 0.4f - holder->local.translate.z };  // just above the floor
+                node->local.scale = footSize * g_settings.floorGlowSize;
+                const float brightness = g_settings.floorGlowStrength / std::max(g_settings.seamGlowStrength, 0.05f);
+                ColorSeamModel(poolModel, g_settings.tiers[a_tier].color, &entry.materials, brightness, 0.0f);
+                node->AttachChild(poolModel, true);
+                holder->AttachChild(node, true);
+                node->Update(update);
+            }
+        }
+
         RE::NiAVObject* light = nullptr;
         if (g_settings.lightSurroundings && g_lightForms[a_tier]) {
-            light = GenDynamicLight(g_lightForms[a_tier], a_chest, holder);
+            // The light sits on its own node so it can be raised toward the walls.
+            auto* lightNode = RE::NiNode::Create(1);
+            if (lightNode) {
+                lightNode->name = "ChestGlowLight";
+                lightNode->local.translate.z = g_settings.lightHeight;
+                holder->AttachChild(lightNode, true);
+                lightNode->Update(update);
+            }
+            light = GenDynamicLight(g_lightForms[a_tier], a_chest, lightNode ? lightNode : holder);
             holder->Update(update);
             if (!light && g_settings.detailedLog) {
                 Log("The game didn't create the floor/wall light for this chest (it may be at its limit of lights).");
@@ -1612,6 +1703,11 @@ namespace
             if (!entry.node || !entry.node->parent) {
                 continue;  // its chest model went away; the scan will tidy it up
             }
+            if (entry.light && g_settings.lightPulse) {
+                if (auto* light = netimmerse_cast<RE::NiLight*>(entry.light.get())) {
+                    light->GetLightRuntimeData().fade = g_settings.lightBrightness * std::max(0.03f, PulseWave(time));
+                }
+            }
             for (auto& glow : entry.materials) {
                 glow.material->baseColorScale = brightness * glow.brightness;
                 if (dance && glow.drift != 0.0f) {
@@ -1637,7 +1733,7 @@ namespace
         std::thread([]() {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(33));
-                if (!g_settings.seamLight || (!g_settings.seamPulse && !g_settings.raysDance)) {
+                if (!g_settings.seamPulse && !g_settings.raysDance && !(g_settings.lightPulse && g_settings.lightSurroundings)) {
                     continue;
                 }
                 if (g_animateQueued.exchange(true)) {
@@ -1750,8 +1846,14 @@ namespace
         RemoveGlow(a_chest);
         const Shape shape = ShapeFor(a_chest);
         if (a_tier < TIER_COUNT && shape != Shape::kOff) {
-            const bool line = g_settings.seamLight && shape != Shape::kWhole;
-            if (!line || !AddSeamLight(a_chest, a_tier, shape)) {
+            const bool seam = g_settings.seamLight && shape != Shape::kWhole;
+            const bool whole = g_settings.wholeGlow || shape == Shape::kWhole;
+            const bool extras = g_settings.lightSurroundings || g_settings.floorGlow;
+            bool       seamBuilt = true;
+            if (seam || extras) {
+                seamBuilt = AddSeamLight(a_chest, a_tier, shape, seam);
+            }
+            if (whole || !seamBuilt) {
                 PlayShader(a_chest, g_shaders[a_tier], -1.0f);  // -1 = glow until we remove it
             }
             if (g_settings.showConsoleMessages) {
@@ -2390,8 +2492,9 @@ namespace
                 g_popID();
             }
 
-            g_separatorText("Glow style");
-            changed |= g_checkbox("Glowing seam with rays (untick: whole chest glows)", &g_settings.seamLight);
+            g_separatorText("Glow style (either, both or neither)");
+            changed |= g_checkbox("Seam glow (glowing line with rays)", &g_settings.seamLight);
+            changed |= g_checkbox("Whole glow (the whole container glows)", &g_settings.wholeGlow);
 
             g_separatorText("Seam glow");
             changed |= g_sliderFloat("Seam glow brightness", &g_settings.seamGlowStrength, 0.1f, 10.0f, "%.1f", 0);
@@ -2411,15 +2514,29 @@ namespace
             changed |= g_sliderFloat("Default seam height (0 = bottom, 1 = top)", &g_settings.seamHeight, 0.0f, 1.0f, "%.2f", 0);
             changed |= g_checkbox("Find the seam from each chest's lid automatically", &g_settings.autoDetectSeam);
             changed |= RenderChestTypeSection();
-            changed |= g_checkbox("Also light up the floor and walls", &g_settings.lightSurroundings);
+
+            g_separatorText("Light around the container");
+            changed |= g_checkbox("Real light (lights walls and floor)", &g_settings.lightSurroundings);
             if (g_settings.lightSurroundings) {
                 changed |= g_sliderFloat("Light reach", &g_settings.lightRadius, 30.0f, 1000.0f, "%.0f", 0);
                 changed |= g_sliderFloat("Light brightness", &g_settings.lightBrightness, 0.1f, 10.0f, "%.1f", 0);
+                changed |= g_sliderFloat("Light height (raise: more walls, less floor)", &g_settings.lightHeight, -60.0f, 200.0f,
+                    "%.0f", 0);
+                changed |= g_checkbox("Light pulses with the glow", &g_settings.lightPulse);
             }
+            changed |= g_checkbox("Floor glow (a soft pool of light on the floor only)", &g_settings.floorGlow);
+            if (g_settings.floorGlow) {
+                changed |= g_sliderFloat("Floor glow size", &g_settings.floorGlowSize, 0.3f, 5.0f, "%.1f", 0);
+                changed |= g_sliderFloat("Floor glow brightness", &g_settings.floorGlowStrength, 0.05f, 5.0f, "%.2f", 0);
+            }
+            Text("Tip: real light with a raised height = mostly walls; floor glow alone = floor only.");
 
-            g_separatorText("Whole-chest glow");
+            g_separatorText("Whole glow");
             changed |= g_sliderFloat("Brightness", &g_settings.glowStrength, 0.0f, 1.0f, "%.2f", 0);
-            changed |= g_sliderFloat("Pulse speed (0 = steady)", &g_settings.pulseSpeed, 0.0f, 5.0f, "%.1f", 0);
+            changed |= g_checkbox("Whole glow pulses", &g_settings.wholePulse);
+            if (g_settings.wholePulse) {
+                changed |= g_sliderFloat("Pulse speed", &g_settings.pulseSpeed, 0.1f, 5.0f, "%.1f", 0);
+            }
             Text("Texture in use: %s", g_textureInUse.c_str());
             Text("(To change the texture, edit GlowTexture in ChestGlow.ini and restart the game.)");
 

@@ -289,6 +289,18 @@ namespace
 		return ok;
 	}
 
+	// A flat square lying on the floor, 1 unit across; the plugin scales it to the container.
+	bool BuildPool(const std::string& path, const std::string& tier, Color4 color)
+	{
+		Mesh m;
+		m.Quad({ -0.5f, -0.5f, 0.0f }, { 0.5f, -0.5f, 0.0f }, { 0.5f, 0.5f, 0.0f }, { -0.5f, 0.5f, 0.0f });
+		NifFile nif;
+		nif.Create(NiVersion::getSSE());
+		nif.GetRootNode()->name.get() = "ChestGlowFloorPool";
+		AddPart(nif, "Pool", m, Tex("FloorPool", tier), color, Vector3(0.0f, 0.0f, 0.0f), 0.8f);
+		return Save(nif, path);
+	}
+
 	bool BuildLine(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
@@ -331,6 +343,9 @@ int main(int argc, char** argv)
 	ok &= BuildAurora(dir, "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
 	ok &= BuildAurora(dir, "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
 	ok &= BuildAurora(dir, "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
-	std::printf(ok ? "Saved 30 models.\n" : "FAILED to save.\n");
+	ok &= BuildPool(dir + "/FloorPoolLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= BuildPool(dir + "/FloorPoolEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= BuildPool(dir + "/FloorPoolCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	std::printf(ok ? "Saved 33 models.\n" : "FAILED to save.\n");
 	return ok ? 0 : 1;
 }
