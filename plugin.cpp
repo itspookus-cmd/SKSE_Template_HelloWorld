@@ -89,6 +89,8 @@ namespace
         bool  raysDance = true;           // rays sway and stretch on their own
         bool  auroraRays = true;          // soft aurora curtains instead of separate rays
         bool  auroraAccent = false;       // a second, higher aurora layer in a shifted color
+        float accentHeight = 0.0f;        // raise or lower the accent layer (game units)
+        float accentSize = 1.0f;          // make the accent layer taller or shorter
         float danceSpeed = 1.0f;          // how fast the rays move
         float danceAmount = 1.5f;         // how far the rays move
         bool  lightSurroundings = true;   // also shine real light onto the floor and walls
@@ -312,6 +314,8 @@ namespace
         g_settings.raysDance = getBool("raysdance", g_settings.raysDance);
         g_settings.auroraRays = getBool("aurorarays", g_settings.auroraRays);
         g_settings.auroraAccent = getBool("auroraaccent", g_settings.auroraAccent);
+        g_settings.accentHeight = std::clamp(getFloat("auroraaccentheight", g_settings.accentHeight), -40.0f, 80.0f);
+        g_settings.accentSize = std::clamp(getFloat("auroraaccentsize", g_settings.accentSize), 0.2f, 3.0f);
         g_settings.danceSpeed = std::clamp(getFloat("dancespeed", g_settings.danceSpeed), 0.1f, 5.0f);
         g_settings.danceAmount = std::clamp(getFloat("danceamount", g_settings.danceAmount), 0.0f, 3.0f);
         g_settings.lightRadius = std::clamp(getFloat("lightradius", g_settings.lightRadius), 30.0f, 1000.0f);
@@ -462,6 +466,9 @@ namespace
              << "; AuroraAccent adds a fainter, higher layer in a shifted color (pink above purple, teal above green).\n"
              << "AuroraRays = " << b(g_settings.auroraRays) << "\n"
              << "AuroraAccent = " << b(g_settings.auroraAccent) << "\n"
+             << "; Accent layer: raise or lower it (game units), and make it taller or shorter (1 = normal).\n"
+             << "AuroraAccentHeight = " << g_settings.accentHeight << "\n"
+             << "AuroraAccentSize = " << g_settings.accentSize << "\n"
              << "; Real colored light around the container. It lights walls and floor alike; raise\n"
              << "; LightHeight (game units) to light the walls more and the floor less.\n"
              << "LightSurroundings = " << b(g_settings.lightSurroundings) << "\n"
@@ -1594,7 +1601,7 @@ namespace
                 node->name = "ChestGlowRay";
                 node->local.translate.x = a_spot.x + out * std::sin(a_spot.yaw);
                 node->local.translate.y = a_spot.y - out * std::cos(a_spot.yaw);
-                node->local.translate.z = 0.0f;
+                node->local.translate.z = a_accent ? g_settings.accentHeight : 0.0f;
 
                 Ray r;
                 r.node.reset(node);
@@ -1602,7 +1609,7 @@ namespace
                 r.lean = a_spot.lean;
                 if (aurora) {
                     r.tilt = a_accent ? 0.32f : 0.22f;                          // curtains lean only a little
-                    r.height = 0.9f + 0.15f * std::cos(seed + a_k * 1.3f);
+                    r.height = (0.9f + 0.15f * std::cos(seed + a_k * 1.3f)) * (a_accent ? g_settings.accentSize : 1.0f);
                     r.phase = seed * 0.37f + a_k * 1.1f + (a_accent ? 1.7f : 0.0f);
                     r.rate = (0.5f + 0.25f * std::fabs(std::sin(seed + a_k * 1.7f))) * (a_accent ? 0.7f : 1.0f);
                     r.swing = 0.5f;
@@ -2505,6 +2512,10 @@ namespace
             changed |= g_checkbox("Aurora curtains (untick: classic rays)", &g_settings.auroraRays);
             if (g_settings.auroraRays) {
                 changed |= g_checkbox("Aurora accent layer (a second, shifted color)", &g_settings.auroraAccent);
+                if (g_settings.auroraAccent) {
+                    changed |= g_sliderFloat("Accent layer height (raise / lower)", &g_settings.accentHeight, -40.0f, 80.0f, "%.0f", 0);
+                    changed |= g_sliderFloat("Accent layer size (taller / shorter)", &g_settings.accentSize, 0.2f, 3.0f, "%.2f", 0);
+                }
             }
             changed |= g_checkbox("Dancing rays", &g_settings.raysDance);
             if (g_settings.raysDance) {
