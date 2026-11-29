@@ -124,7 +124,7 @@ namespace
     };
     std::map<std::string, Shape> g_modelShapes;
     std::map<std::string, float> g_modelFrameBottom;  // front frame: bottom edge per model (0..1)
-    std::set<std::string>        g_modelFlipFront;    // models whose front is on the +Y side
+    std::map<std::string, int>   g_modelFrontSide;    // front frame: which side is the front (0..3, steps of 90 degrees)
     std::map<std::string, float> g_modelSize;         // glow line size per model (1 = the model's full outline)
 
     float SizeFor(const std::string& a_model)
@@ -141,10 +141,11 @@ namespace
         return it != g_modelFrameBottom.end() ? it->second : 0.05f;
     }
 
-    bool FlipFrontFor(const std::string& a_model)
+    int FrontSideFor(const std::string& a_model)
     {
         std::scoped_lock guard(g_seamTableLock);
-        return g_modelFlipFront.contains(a_model);
+        auto             it = g_modelFrontSide.find(a_model);
+        return it != g_modelFrontSide.end() ? it->second : 0;
     }
 
     const char* ShapeName(Shape a_shape)
@@ -286,7 +287,7 @@ namespace
             g_modelSeamHeights.clear();
             g_modelShapes.clear();
             g_modelFrameBottom.clear();
-            g_modelFlipFront.clear();
+            g_modelFrontSide.clear();
             g_modelSize.clear();
             for (auto& [key, value] : values) {
                 if (key.rfind("size:", 0) == 0) {
@@ -299,10 +300,15 @@ namespace
                         g_modelFrameBottom[key.substr(12)] = std::clamp(std::stof(value), 0.0f, 1.0f);
                     } catch (...) {
                     }
-                } else if (key.rfind("flipfront:", 0) == 0) {
+                } else if (key.rfind("frontside:", 0) == 0) {
+                    try {
+                        g_modelFrontSide[key.substr(10)] = ((std::stoi(value) % 4) + 4) % 4;
+                    } catch (...) {
+                    }
+                } else if (key.rfind("flipfront:", 0) == 0) {  // older setting: the opposite side
                     const std::string v = ToLower(value);
                     if (v == "true" || v == "1" || v == "yes") {
-                        g_modelFlipFront.insert(key.substr(10));
+                        g_modelFrontSide.try_emplace(key.substr(10), 2);
                     }
                 } else if (key.rfind("shape:", 0) == 0) {
                     const std::string v = ToLower(value);
@@ -411,12 +417,14 @@ namespace
             for (auto& [model, shape] : g_modelShapes) {
                 file << "Shape:" << model << " = " << ShapeName(shape) << "\n";
             }
-            file << "; Front frame: where its bottom edge is (0..1), and models whose front is on the other side.\n";
+            file << "; Front frame: where its bottom edge is (0..1), and which side is the front (0-3).\n";
             for (auto& [model, bottom] : g_modelFrameBottom) {
                 file << "FrameBottom:" << model << " = " << bottom << "\n";
             }
-            for (auto& model : g_modelFlipFront) {
-                file << "FlipFront:" << model << " = true\n";
+            for (auto& [model, side] : g_modelFrontSide) {
+                if (side != 0) {
+                    file << "FrontSide:" << model << " = " << side << "\n";
+                }
             }
             file << "; Glow line size per model (1 = the model's full outline; for front frames, the width).\n";
             for (auto& [model, size] : g_modelSize) {
@@ -1195,11 +1203,10 @@ namespace
             return false;
         }
         const std::string modelPath = GetModelPath(a_chest);
-        const float       frontSign = FlipFrontFor(modelPath) ? 1.0f : -1.0f;  // which side is the front
+        const int         frontSide = FrontSideFor(modelPath);  // which side is the front (0..3)
 
         // Your size for this chest type: shrinks or grows the outline around its center.
         // (Front frames only change width, so they stay on the front face.)
-        const float frontFace = frontSign < 0.0f ? minY : maxY;
         {
             const float size = SizeFor(modelPath);
             auto        resize = [size](float& a_low, float& a_high) {
@@ -1207,8 +1214,12 @@ namespace
                 a_low = center - half;
                 a_high = center + half;
             };
-            resize(minX, maxX);
             if (!front) {
+                resize(minX, maxX);
+                resize(minY, maxY);
+            } else if (frontSide % 2 == 0) {
+                resize(minX, maxX);
+            } else {
                 resize(minY, maxY);
             }
         }
@@ -1227,15 +1238,23 @@ namespace
         SeamLight entry;
         constexpr float margin = 0.6f;  // sit just outside the chest's surface
         constexpr float pi = 3.14159265f;
-        // Front frame: the front face's position (relative to the center).
-        const float frontY = frontFace - (minY + maxY) * 0.5f + frontSign * margin;
+        // Front frame: built as if the front faced -Y, then turned to the chosen side.
+        const float frontAngle = static_cast<float>(frontSide) * pi * 0.5f;
+        const bool  faceAlongX = frontSide % 2 == 0;
+        const float faceWidth = (faceAlongX ? (maxX - minX) : (maxY - minY)) + 2.0f * margin;
+        const float faceDepth = faceAlongX ? (maxY - minY) : (maxX - minX);
+        const float frontY = -(faceDepth * 0.5f + margin);  // the front face, in the front's own frame
+        auto        turn = [&](float a_x, float a_y) {        // front's frame -> around the chest's center
+            const float c = std::cos(frontAngle), sn = std::sin(frontAngle);
+            return std::pair<float, float>{ a_x * c - a_y * sn, a_x * sn + a_y * c };
+        };
 
         if (front) {
             // A rectangle on the front: top and bottom lines stretched to the width,
             // left and right lines turned upright and stretched to the frame's height.
             const float bottomFraction = std::min(FrameBottomFor(modelPath), topFraction - 0.02f);
             const float frameHeight = std::max(2.0f, (topFraction - bottomFraction) * (maxZ - minZ));
-            const float width = (maxX - minX) + 2.0f * margin;
+            const float width = faceWidth;
             RE::NiMatrix3 across;
             across.entry[0][0] = width;
             RE::NiMatrix3 upright;
@@ -1248,8 +1267,9 @@ namespace
                     return;
                 }
                 node->name = "ChestGlowFrameLine";
-                node->local.translate = { a_x, frontY, a_z };
-                node->local.rotate = a_rotate;
+                const auto [x, y] = turn(a_x, frontY);
+                node->local.translate = { x, y, a_z };
+                node->local.rotate = RotZ(frontAngle) * a_rotate;
                 ColorSeamModel(line, g_settings.tiers[a_tier].color, &entry.materials);
                 node->AttachChild(line, true);
                 holder->AttachChild(node, true);
@@ -1290,12 +1310,12 @@ namespace
 
             if (front) {
                 // Along the top edge of the front frame, fanning out toward the ends.
-                const float half = (maxX - minX) * 0.5f + margin;
+                const float half = faceWidth * 0.5f;
                 const int   count = std::clamp(static_cast<int>(std::lround(half * 2.0f / 11.0f)), 2, 7);
                 for (int i = 0; i < count; ++i) {
                     const float along = -half + (i + 0.5f) * (2.0f * half / count);
-                    spots.push_back({ along, frontY + frontSign * 0.3f, frontSign < 0.0f ? 0.0f : pi,
-                        along / half * 0.35f * -frontSign });
+                    const auto [x, y] = turn(along, frontY - 0.3f);
+                    spots.push_back({ x, y, frontAngle, along / half * 0.35f });
                 }
             } else if (round) {
                 // Evenly around the ellipse, each ray facing straight out.
@@ -2080,13 +2100,16 @@ namespace
                     g_modelFrameBottom[info.model] = bottom;
                     changed = true;
                 }
-                bool flip = FlipFrontFor(info.model);
-                if (g_checkbox("The front is on the other side", &flip)) {
+                const int side = FrontSideFor(info.model);
+                Text("The frame is on side %d of 4.", side + 1);
+                g_sameLine(0.0f, -1.0f);
+                if (g_button("Move frame to the next side", { 0.0f, 0.0f })) {
                     std::scoped_lock guard(g_seamTableLock);
-                    if (flip) {
-                        g_modelFlipFront.insert(info.model);
+                    const int next = (side + 1) % 4;
+                    if (next == 0) {
+                        g_modelFrontSide.erase(info.model);
                     } else {
-                        g_modelFlipFront.erase(info.model);
+                        g_modelFrontSide[info.model] = next;
                     }
                     changed = true;
                 }
