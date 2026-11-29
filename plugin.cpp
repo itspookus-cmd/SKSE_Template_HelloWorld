@@ -80,6 +80,7 @@ namespace
             { "Common", "Common", true, 0, 100, false, RE::Color(60, 220, 80, 255) },             // green
         };
         bool artifactsAreLegendary = true;  // Daedric artifacts always count as Legendary
+        std::string ignoreWeapons = "Wooden Sword, Fishing Rod";  // names (or parts of names) that never count
 
         bool  seamLight = true;           // the glowing seam line with rays or curtains
         bool  wholeGlow = false;          // the whole container glows (can be on together with the seam)
@@ -294,6 +295,9 @@ namespace
             tier.color = getColor((key + "color").c_str(), tier.color);
         }
         g_settings.artifactsAreLegendary = getBool("artifactsarelegendary", g_settings.artifactsAreLegendary);
+        if (auto it = values.find("ignoreweapons"); it != values.end()) {
+            g_settings.ignoreWeapons = it->second;
+        }
         if (auto it = values.find("glowstyle"); it != values.end()) {  // older setting
             const std::string style = ToLower(it->second);
             g_settings.seamLight = style != "whole";
@@ -447,7 +451,9 @@ namespace
         }
         file << "[Rules]\n"
              << "; Daedric artifacts always count as Legendary, whatever their value.\n"
-             << "ArtifactsAreLegendary = " << b(g_settings.artifactsAreLegendary) << "\n\n"
+             << "ArtifactsAreLegendary = " << b(g_settings.artifactsAreLegendary) << "\n"
+             << "; Weapons whose name contains any of these (comma separated) are ignored.\n"
+             << "IgnoreWeapons = " << g_settings.ignoreWeapons << "\n\n"
              << "[Glow]\n"
              << "; SeamGlow = glowing line and rays at the lid seam. WholeGlow = the whole container glows.\n"
              << "; Either, both or neither.\n"
@@ -590,6 +596,28 @@ namespace
     ChestReport g_lastReport;
     bool        g_hasReport = false;
 
+    bool IsIgnoredWeapon(const char* a_name)
+    {
+        if (!a_name || !*a_name) {
+            return false;
+        }
+        const std::string name = ToLower(a_name);
+        std::string       list = g_settings.ignoreWeapons;
+        std::size_t       start = 0;
+        while (start <= list.size()) {
+            std::size_t end = list.find(',', start);
+            if (end == std::string::npos) {
+                end = list.size();
+            }
+            const std::string word = ToLower(Trim(list.substr(start, end - start)));
+            if (!word.empty() && name.find(word) != std::string::npos) {
+                return true;
+            }
+            start = end + 1;
+        }
+        return false;
+    }
+
     ChestReport CheckChest(RE::TESObjectREFR* a_chest)
     {
         ChestReport report;
@@ -604,7 +632,7 @@ namespace
                 continue;
             }
             auto* weapon = object->As<RE::TESObjectWEAP>();
-            if (!weapon) {
+            if (!weapon || IsIgnoredWeapon(weapon->GetName())) {
                 continue;
             }
             ++report.weaponsFound;
