@@ -804,15 +804,10 @@ namespace
     //  Turning the glow on and off
     // ---------------------------------------------------------------
 
-    // Asks the game itself to play an effect on an object. (Older versions of the
-    // library don't include this, so we call the game's own function directly,
-    // the same way newer versions of the library do.)
+    // Asks the game to play an effect on an object.
     RE::ShaderReferenceEffect* PlayShader(RE::TESObjectREFR* a_ref, RE::TESEffectShader* a_shader, float a_duration)
     {
-        using func_t = RE::ShaderReferenceEffect* (*)(RE::TESObjectREFR*, RE::TESEffectShader*, float,
-            RE::TESObjectREFR*, bool, bool, RE::NiAVObject*, bool);
-        static REL::Relocation<func_t> func{ RELOCATION_ID(19446, 19872) };
-        return func(a_ref, a_shader, a_duration, nullptr, false, false, nullptr, false);
+        return a_ref->ApplyEffectShader(a_shader, a_duration);
     }
 
     // ---------------------------------------------------------------
@@ -846,24 +841,19 @@ namespace
         return std::all_of(std::begin(g_lightForms), std::end(g_lightForms), [](auto* l) { return l != nullptr; });
     }
 
-    // The game's own functions (same ones Light Placer uses).
+    // The game's own light functions (the same ones Light Placer uses).
     RE::NiAVObject* GenDynamicLight(RE::TESObjectLIGH* a_light, RE::TESObjectREFR* a_ref, RE::NiNode* a_node)
     {
-        using func_t = RE::NiAVObject* (*)(RE::TESObjectLIGH*, RE::TESObjectREFR*, RE::NiNode*, char, char, char);
-        static REL::Relocation<func_t> func{ RELOCATION_ID(17208, 17610) };
-        return func(a_light, a_ref, a_node, true, true, false);
+        return a_light->GenDynamic(a_ref, a_node, true, true, false);
     }
 
     void RemoveFromLighting(RE::NiAVObject* a_light)
     {
-        static REL::Relocation<void**> shaderState{ RELOCATION_ID(513211, 390951) };  // BSShaderManager::State
-        auto* shadowSceneNode = shaderState.get() ? shaderState.get()[0] : nullptr;   // its first member
-        if (!shadowSceneNode || !a_light) {
-            return;
+        auto* shadowSceneNode = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
+        auto* light = a_light ? netimmerse_cast<RE::NiLight*>(a_light) : nullptr;
+        if (shadowSceneNode && light) {
+            shadowSceneNode->RemoveLight(light);
         }
-        using func_t = void (*)(void*, RE::NiAVObject*);
-        static REL::Relocation<func_t> func{ RELOCATION_ID(99697, 106331) };  // ShadowSceneNode::RemoveLight
-        func(shadowSceneNode, a_light);
     }
 
     // One light ray on a chest, and how it moves.
@@ -969,22 +959,9 @@ namespace
     // The game's own model loader and copier (same ones Light Placer uses).
     RE::NiNode* LoadModel(const char* a_path)
     {
-        struct Args  // BSModelDB::DBTraits::ArgsType
-        {
-            std::uint32_t lodMult{ 0 };
-            std::uint32_t texLoadLevel{ 3 };
-            bool          unk8{ true };
-            bool          unk9{ false };
-            bool          unkA{ true };
-            bool          postProcess{ true };
-        };
-        static_assert(sizeof(Args) == 0xC);
-        using func_t = std::uint32_t (*)(const char*, RE::NiPointer<RE::NiNode>&, const Args&);
-        static REL::Relocation<func_t> func{ RELOCATION_ID(74040, 75782) };  // BSModelDB::Demand
-
-        RE::NiPointer<RE::NiNode> model;
-        const Args                args{};
-        if (func(a_path, model, args) != 0 || !model) {
+        RE::NiPointer<RE::NiNode>              model;
+        const RE::BSModelDB::DBTraits::ArgsType args{};
+        if (RE::BSModelDB::Demand(a_path, model, args) != RE::BSResource::ErrorCode::kNone || !model) {
             return nullptr;
         }
         auto* result = model.get();
@@ -994,9 +971,7 @@ namespace
 
     RE::NiAVObject* CloneModel(RE::NiAVObject* a_model)
     {
-        using func_t = RE::NiObject* (*)(RE::NiObject*);
-        static REL::Relocation<func_t> func{ RELOCATION_ID(68835, 70187) };  // NiObject::Clone
-        return static_cast<RE::NiAVObject*>(func(a_model));
+        return static_cast<RE::NiAVObject*>(a_model->Clone());
     }
 
     RE::NiNode* GetSeamTemplate(int a_tier)
@@ -1219,8 +1194,8 @@ namespace
         std::vector<GlowMaterial>* a_materials = nullptr, float a_brightness = 1.0f, float a_drift = 0.0f)
     {
         RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
-            auto& props = a_geometry->GetGeometryRuntimeData().properties;
-            auto* shader = netimmerse_cast<RE::BSEffectShaderProperty*>(props[RE::BSGeometry::States::kEffect].get());
+            auto* property = a_geometry->GetGeometryRuntimeData().shaderProperty.get();
+            auto* shader = property ? netimmerse_cast<RE::BSEffectShaderProperty*>(property) : nullptr;
             if (shader && shader->material) {
                 auto* material = static_cast<RE::BSEffectShaderMaterial*>(shader->material);
                 material->baseColor.red = a_color.red / 255.0f;
@@ -2233,12 +2208,12 @@ namespace
             float x, y, z, w;
         };
 
-        SKSE::WinAPI::HMODULE g_framework = nullptr;
+        REX::W32::HMODULE g_framework = nullptr;
 
         template <class T>
         T Find(const char* a_name)
         {
-            return g_framework ? reinterpret_cast<T>(SKSE::WinAPI::GetProcAddress(g_framework, a_name)) : nullptr;
+            return g_framework ? reinterpret_cast<T>(REX::W32::GetProcAddress(g_framework, a_name)) : nullptr;
         }
 
         // The drawing functions we use.
@@ -2594,8 +2569,7 @@ namespace
 
         void Register()
         {
-            // (CommonLib turns this name into its own Windows helper.)
-            g_framework = GetModuleHandle(L"SKSEMenuFramework");
+            g_framework = REX::W32::GetModuleHandleW(L"SKSEMenuFramework");
             if (!g_framework) {
                 Log("SKSE Menu Framework not found, so there is no in-game menu. (Settings still work from ChestGlow.ini.)");
                 return;
