@@ -14,6 +14,7 @@
 // =====================================================================
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -126,6 +127,31 @@ namespace
     std::map<std::string, float> g_modelFrameBottom;  // front frame: bottom edge per model (0..1)
     std::map<std::string, int>   g_modelFrontSide;    // front frame: which side is the front (0..3, steps of 90 degrees)
     std::map<std::string, float> g_modelSize;         // glow line size per model (1 = the model's full outline)
+
+    std::map<std::string, float>                g_modelDepth;        // box line: front-to-back size (1 = full)
+    std::map<std::string, float>                g_modelFrameHeight;  // front frame: height (share of the model's height)
+    std::map<std::string, std::array<float, 3>> g_modelOffset;       // move left/right, forward/back, up/down (game units)
+
+    float DepthFor(const std::string& a_model, float a_default)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        auto             it = g_modelDepth.find(a_model);
+        return it != g_modelDepth.end() ? it->second : a_default;
+    }
+
+    float FrameHeightFor(const std::string& a_model)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        auto             it = g_modelFrameHeight.find(a_model);
+        return it != g_modelFrameHeight.end() ? it->second : NAN;
+    }
+
+    std::array<float, 3> OffsetFor(const std::string& a_model)
+    {
+        std::scoped_lock guard(g_seamTableLock);
+        auto             it = g_modelOffset.find(a_model);
+        return it != g_modelOffset.end() ? it->second : std::array<float, 3>{ 0.0f, 0.0f, 0.0f };
+    }
 
     float SizeFor(const std::string& a_model)
     {
@@ -289,10 +315,39 @@ namespace
             g_modelFrameBottom.clear();
             g_modelFrontSide.clear();
             g_modelSize.clear();
+            g_modelDepth.clear();
+            g_modelFrameHeight.clear();
+            g_modelOffset.clear();
             for (auto& [key, value] : values) {
-                if (key.rfind("size:", 0) == 0) {
+                if (key.rfind("depth:", 0) == 0) {
                     try {
-                        g_modelSize[key.substr(5)] = std::clamp(std::stof(value), 0.2f, 2.0f);
+                        g_modelDepth[key.substr(6)] = std::clamp(std::stof(value), 0.1f, 2.0f);
+                    } catch (...) {
+                    }
+                } else if (key.rfind("frameheight:", 0) == 0) {
+                    try {
+                        g_modelFrameHeight[key.substr(12)] = std::clamp(std::stof(value), 0.01f, 1.0f);
+                    } catch (...) {
+                    }
+                } else if (key.rfind("offset:", 0) == 0) {
+                    std::stringstream    ss(value);
+                    std::string          part;
+                    std::array<float, 3> offset{};
+                    bool                 ok = true;
+                    for (auto& v : offset) {
+                        try {
+                            ok = ok && std::getline(ss, part, ',');
+                            v = ok ? std::clamp(std::stof(Trim(part)), -100.0f, 100.0f) : 0.0f;
+                        } catch (...) {
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        g_modelOffset[key.substr(7)] = offset;
+                    }
+                } else if (key.rfind("size:", 0) == 0) {
+                    try {
+                        g_modelSize[key.substr(5)] = std::clamp(std::stof(value), 0.1f, 2.0f);
                     } catch (...) {
                     }
                 } else if (key.rfind("framebottom:", 0) == 0) {
@@ -429,6 +484,17 @@ namespace
             file << "; Glow line size per model (1 = the model's full outline; for front frames, the width).\n";
             for (auto& [model, size] : g_modelSize) {
                 file << "Size:" << model << " = " << size << "\n";
+            }
+            file << "; Box lines: front-to-back size. Front frames: height (share of the model's height).\n"
+                 << "; Offset: move left/right, forward/back, up/down in game units (not for round rings).\n";
+            for (auto& [model, depth] : g_modelDepth) {
+                file << "Depth:" << model << " = " << depth << "\n";
+            }
+            for (auto& [model, height] : g_modelFrameHeight) {
+                file << "FrameHeight:" << model << " = " << height << "\n";
+            }
+            for (auto& [model, offset] : g_modelOffset) {
+                file << "Offset:" << model << " = " << offset[0] << ", " << offset[1] << ", " << offset[2] << "\n";
             }
         }
         Log("Settings saved to ChestGlow.ini.");
@@ -1214,9 +1280,15 @@ namespace
                 a_low = center - half;
                 a_high = center + half;
             };
-            if (!front) {
+            if (round) {
                 resize(minX, maxX);
                 resize(minY, maxY);
+            } else if (!front) {
+                resize(minX, maxX);  // width
+                const float depth = DepthFor(modelPath, size);
+                const float center = (minY + maxY) * 0.5f, half = (maxY - minY) * 0.5f * depth;
+                minY = center - half;
+                maxY = center + half;
             } else if (frontSide % 2 == 0) {
                 resize(minX, maxX);
             } else {
@@ -1249,11 +1321,29 @@ namespace
             return std::pair<float, float>{ a_x * c - a_y * sn, a_x * sn + a_y * c };
         };
 
+        // Your position for this chest type (round rings stay as they are).
+        // On a front frame, left/right and forward/back follow the frame's side.
+        if (!round) {
+            const auto offset = OffsetFor(modelPath);
+            if (front) {
+                const auto [dx, dy] = turn(offset[0], -offset[1]);  // forward = away from the face
+                holder->local.translate.x += dx;
+                holder->local.translate.y += dy;
+            } else {
+                holder->local.translate.x += offset[0];
+                holder->local.translate.y += offset[1];
+            }
+            holder->local.translate.z += offset[2];
+        }
+
         if (front) {
             // A rectangle on the front: top and bottom lines stretched to the width,
             // left and right lines turned upright and stretched to the frame's height.
-            const float bottomFraction = std::min(FrameBottomFor(modelPath), topFraction - 0.02f);
-            const float frameHeight = std::max(2.0f, (topFraction - bottomFraction) * (maxZ - minZ));
+            float heightFraction = FrameHeightFor(modelPath);
+            if (std::isnan(heightFraction)) {  // not set: from the top down to the frame bottom
+                heightFraction = topFraction - std::min(FrameBottomFor(modelPath), topFraction - 0.02f);
+            }
+            const float frameHeight = std::max(2.0f, heightFraction * (maxZ - minZ));
             const float width = faceWidth;
             RE::NiMatrix3 across;
             across.entry[0][0] = width;
@@ -2080,12 +2170,49 @@ namespace
             }
             // Front frame options.
             const Shape effective = shape == Shape::kAuto ? info.autoShape : shape;
-            if (effective != Shape::kWhole && effective != Shape::kOff) {
-                float size = SizeFor(info.model);
-                const char* label = effective == Shape::kFront ? "Frame width (1 = full width)" : "Glow line size (1 = full outline)";
-                if (g_sliderFloat(label, &size, 0.2f, 2.0f, "%.2f", 0)) {
+            const bool isRound = effective == Shape::kRound;
+            const bool isBox = effective == Shape::kBox || effective == Shape::kFront;
+            if (isRound || isBox) {
+                float       size = SizeFor(info.model);
+                const char* label = isRound ? "Ring size (1 = full outline)" : "Width (1 = full width)";
+                if (g_sliderFloat(label, &size, 0.1f, 2.0f, "%.2f", 0)) {
                     std::scoped_lock guard(g_seamTableLock);
                     g_modelSize[info.model] = size;
+                    changed = true;
+                }
+            }
+            if (effective == Shape::kBox) {
+                float depth = DepthFor(info.model, SizeFor(info.model));
+                if (g_sliderFloat("Depth, front to back (1 = full)", &depth, 0.1f, 2.0f, "%.2f", 0)) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    g_modelDepth[info.model] = depth;
+                    changed = true;
+                }
+            }
+            if (effective == Shape::kFront) {
+                float height = FrameHeightFor(info.model);
+                if (std::isnan(height)) {
+                    height = std::max(0.02f, info.inUse - FrameBottomFor(info.model));
+                }
+                if (g_sliderFloat("Height (share of the model's height)", &height, 0.01f, 1.0f, "%.2f", 0)) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    g_modelFrameHeight[info.model] = height;
+                    changed = true;
+                }
+            }
+            if (isBox) {
+                auto        offset = OffsetFor(info.model);
+                const char* names[3] = { "Move left / right", "Move forward / back", "Move up / down" };
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (g_sliderFloat(names[axis], &offset[axis], -50.0f, 50.0f, "%.1f", 0)) {
+                        std::scoped_lock guard(g_seamTableLock);
+                        g_modelOffset[info.model] = offset;
+                        changed = true;
+                    }
+                }
+                if (g_button("Reset position", { 0.0f, 0.0f })) {
+                    std::scoped_lock guard(g_seamTableLock);
+                    g_modelOffset.erase(info.model);
                     changed = true;
                 }
             }
@@ -2093,13 +2220,7 @@ namespace
                 Text("(Auto means: %s)", ShapeName(info.autoShape));
             }
             if (effective == Shape::kFront) {
-                Text("Front frame: its top is the seam height above.");
-                float bottom = FrameBottomFor(info.model);
-                if (g_sliderFloat("Frame bottom (0 = bottom, 1 = top)", &bottom, 0.0f, 1.0f, "%.2f", 0)) {
-                    std::scoped_lock guard(g_seamTableLock);
-                    g_modelFrameBottom[info.model] = bottom;
-                    changed = true;
-                }
+                Text("Front frame: its top edge is at the seam height, then Height reaches down.");
                 const int side = FrontSideFor(info.model);
                 Text("The frame is on side %d of 4.", side + 1);
                 g_sameLine(0.0f, -1.0f);
