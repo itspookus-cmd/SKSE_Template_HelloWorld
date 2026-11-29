@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -2202,6 +2203,184 @@ namespace
     };
     CrosshairListener g_crosshairListener;
 
+    // ------------------------------------------------------------------
+    // Test room: one of every container model, each holding one sword.
+    // ------------------------------------------------------------------
+    std::mutex               g_testRoomLock;
+    std::vector<RE::FormID>  g_testRoom;         // containers we placed (kept in the save)
+    std::string              g_testRoomMessage;  // shown in the menu
+
+    void SetTestRoomMessage(const std::string& a_text)
+    {
+        std::scoped_lock guard(g_testRoomLock);
+        g_testRoomMessage = a_text;
+    }
+
+    void ClearTestRoomNow()
+    {
+        std::vector<RE::FormID> ids;
+        {
+            std::scoped_lock guard(g_testRoomLock);
+            ids.swap(g_testRoom);
+        }
+        int removed = 0;
+        for (auto id : ids) {
+            g_nearbyContainers.erase(id);
+            auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id);
+            if (!ref) {
+                continue;
+            }
+            RemoveGlow(ref);
+            ref->Disable();
+            ref->SetDelete(true);
+            ++removed;
+        }
+        Log("Test room: removed " + std::to_string(removed) + " container(s).");
+        SetTestRoomMessage("Removed " + std::to_string(removed) + " test container(s).");
+    }
+
+    void BuildTestRoomNow()
+    {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        auto* data = RE::TESDataHandler::GetSingleton();
+        if (!player || !data || !player->GetParentCell()) {
+            SetTestRoomMessage("Load a save first.");
+            return;
+        }
+        ClearTestRoomNow();  // never stack two rooms
+
+        // The sword that goes in every container: Iron Sword, or any weapon if that's missing.
+        RE::TESObjectWEAP* sword = RE::TESForm::LookupByID<RE::TESObjectWEAP>(0x00012EB7);
+        if (!sword) {
+            for (auto* weapon : data->GetFormArray<RE::TESObjectWEAP>()) {
+                if (weapon && weapon->GetPlayable()) {
+                    sword = weapon;
+                    break;
+                }
+            }
+        }
+        if (!sword) {
+            SetTestRoomMessage("No sword found to put in the containers.");
+            return;
+        }
+
+        // One container per model (many containers share the same model).
+        std::map<std::string, RE::TESObjectCONT*> byModel;  // sorted by model path, so similar ones sit together
+        for (auto* container : data->GetFormArray<RE::TESObjectCONT>()) {
+            const char* model = container ? container->GetModel() : nullptr;
+            if (!model || !*model) {
+                continue;
+            }
+            std::string key = ToLower(model);
+            std::replace(key.begin(), key.end(), '/', '\\');
+            if (key.find("marker") != std::string::npos) {
+                continue;  // invisible editor markers
+            }
+            byModel.emplace(key, container);
+        }
+
+        // Lay them out in a grid in front of the player, facing the player.
+        constexpr int   columns = 8;
+        constexpr float spacing = 220.0f;
+        constexpr float firstRow = 250.0f;
+        const float     angle = player->GetAngleZ();
+        const RE::NiPoint3 forward{ std::sin(angle), std::cos(angle), 0.0f };
+        const RE::NiPoint3 right{ std::cos(angle), -std::sin(angle), 0.0f };
+        const RE::NiPoint3 origin = player->GetPosition();
+
+        std::vector<RE::FormID> placed;
+        int                     index = 0;
+        for (auto& [model, container] : byModel) {
+            const int   row = index / columns;
+            const float column = static_cast<float>(index % columns) - (columns - 1) * 0.5f;
+            ++index;
+
+            auto ref = player->PlaceObjectAtMe(container, false);
+            if (!ref) {
+                continue;
+            }
+            ref->SetPosition(origin + forward * (firstRow + row * spacing) + right * (column * spacing));
+            ref->SetAngle(RE::NiPoint3{ 0.0f, 0.0f, angle + RE::NI_PI });
+
+            // Empty it, then put in exactly one sword.
+            ref->InitInventoryIfRequired();
+            for (auto& [object, entry] : ref->GetInventory()) {
+                if (object && entry.first > 0) {
+                    ref->RemoveItem(object, entry.first, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+                }
+            }
+            ref->AddObjectToContainer(sword, nullptr, 1, nullptr);
+
+            placed.push_back(ref->GetFormID());
+            g_nearbyContainers.insert(ref->GetFormID());
+            Log("Test room #" + std::to_string(index) + ": " + model);
+        }
+        {
+            std::scoped_lock guard(g_testRoomLock);
+            g_testRoom = placed;
+        }
+        Log("Test room: placed " + std::to_string(placed.size()) + " container(s).");
+        SetTestRoomMessage("Placed " + std::to_string(placed.size()) + " containers in front of you, each with one " +
+                           (sword->GetName() ? sword->GetName() : "sword") + ".");
+        QueueRefreshAll();
+    }
+
+    void QueueTestRoom(bool a_build)
+    {
+        if (auto* tasks = SKSE::GetTaskInterface()) {
+            tasks->AddTask([a_build]() { a_build ? BuildTestRoomNow() : ClearTestRoomNow(); });
+        }
+    }
+
+    // The list of placed test containers is kept in the SKSE co-save, so "Remove" works after reloading.
+    constexpr std::uint32_t TEST_ROOM_RECORD = 'TRUM';
+
+    void OnGameSaved(SKSE::SerializationInterface* a_intfc)
+    {
+        std::vector<RE::FormID> ids;
+        {
+            std::scoped_lock guard(g_testRoomLock);
+            ids = g_testRoom;
+        }
+        if (!a_intfc->OpenRecord(TEST_ROOM_RECORD, 1)) {
+            return;
+        }
+        const auto count = static_cast<std::uint32_t>(ids.size());
+        a_intfc->WriteRecordData(count);
+        for (auto id : ids) {
+            a_intfc->WriteRecordData(id);
+        }
+    }
+
+    void OnGameLoaded(SKSE::SerializationInterface* a_intfc)
+    {
+        std::vector<RE::FormID> ids;
+        std::uint32_t           type = 0, version = 0, length = 0;
+        while (a_intfc->GetNextRecordInfo(type, version, length)) {
+            if (type != TEST_ROOM_RECORD) {
+                continue;
+            }
+            std::uint32_t count = 0;
+            a_intfc->ReadRecordData(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                RE::FormID oldID = 0, newID = 0;
+                if (a_intfc->ReadRecordData(oldID) && a_intfc->ResolveFormID(oldID, newID)) {
+                    ids.push_back(newID);
+                }
+            }
+        }
+        std::scoped_lock guard(g_testRoomLock);
+        g_testRoom = ids;
+        g_testRoomMessage.clear();
+    }
+
+    void OnGameReverted(SKSE::SerializationInterface*)
+    {
+        std::scoped_lock guard(g_testRoomLock);
+        g_testRoom.clear();
+        g_testRoomMessage.clear();
+    }
+
     class ActivateListener : public RE::BSTEventSink<RE::TESActivateEvent>
     {
     public:
@@ -2572,6 +2751,28 @@ namespace
             }
             Text("Changes apply right away. Press Save to keep them for next time.");
 
+            g_separatorText("Test room");
+            Text("Places one of every container type in a grid in front of you, each with one sword,");
+            Text("so you can point at each one and fix its seam. Stand on flat open ground first.");
+            if (g_button("Build test room", { 0.0f, 0.0f })) {
+                SetTestRoomMessage("Building...");
+                QueueTestRoom(true);
+            }
+            g_sameLine(0.0f, -1.0f);
+            if (g_button("Remove test room", { 0.0f, 0.0f })) {
+                QueueTestRoom(false);
+            }
+            {
+                std::string message;
+                {
+                    std::scoped_lock guard(g_testRoomLock);
+                    message = g_testRoomMessage;
+                }
+                if (!message.empty()) {
+                    Text("%s", message.c_str());
+                }
+            }
+
             g_separatorText("Last chest checked (for testing)");
             ChestReport report;
             bool        has = false;
@@ -2667,6 +2868,13 @@ namespace
 SKSEPluginLoad(const SKSE::LoadInterface* skse)
 {
     SKSE::Init(skse);
+
+    if (auto* serialization = SKSE::GetSerializationInterface()) {
+        serialization->SetUniqueID('CGLW');
+        serialization->SetSaveCallback(OnGameSaved);
+        serialization->SetLoadCallback(OnGameLoaded);
+        serialization->SetRevertCallback(OnGameReverted);
+    }
 
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* message) {
         switch (message->type) {
