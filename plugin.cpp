@@ -86,6 +86,8 @@ namespace
         bool  seamPulse = true;           // fade the seam glow up and down
         float pulseTime = 4.0f;           // seconds to fade from off to full (and back)
         bool  raysDance = true;           // rays sway and stretch on their own
+        bool  auroraRays = true;          // soft aurora curtains instead of separate rays
+        bool  auroraAccent = true;        // a second, higher aurora layer in a shifted color
         float danceSpeed = 1.0f;          // how fast the rays move
         float danceAmount = 1.0f;         // how far the rays move
         bool  lightSurroundings = true;   // also shine real light onto the floor and walls
@@ -291,6 +293,8 @@ namespace
         g_settings.seamPulse = getBool("seampulse", g_settings.seamPulse);
         g_settings.pulseTime = std::clamp(getFloat("pulsetime", g_settings.pulseTime), 0.5f, 15.0f);
         g_settings.raysDance = getBool("raysdance", g_settings.raysDance);
+        g_settings.auroraRays = getBool("aurorarays", g_settings.auroraRays);
+        g_settings.auroraAccent = getBool("auroraaccent", g_settings.auroraAccent);
         g_settings.danceSpeed = std::clamp(getFloat("dancespeed", g_settings.danceSpeed), 0.1f, 5.0f);
         g_settings.danceAmount = std::clamp(getFloat("danceamount", g_settings.danceAmount), 0.0f, 3.0f);
         g_settings.lightRadius = std::clamp(getFloat("lightradius", g_settings.lightRadius), 30.0f, 1000.0f);
@@ -435,6 +439,10 @@ namespace
              << "RaysDance = " << b(g_settings.raysDance) << "\n"
              << "DanceSpeed = " << g_settings.danceSpeed << "\n"
              << "DanceAmount = " << g_settings.danceAmount << "\n"
+             << "; Aurora: soft curtains of light instead of separate rays, with slowly drifting streaks.\n"
+             << "; AuroraAccent adds a fainter, higher layer in a shifted color (pink above purple, teal above green).\n"
+             << "AuroraRays = " << b(g_settings.auroraRays) << "\n"
+             << "AuroraAccent = " << b(g_settings.auroraAccent) << "\n"
              << "; Also shine real colored light onto the floor and walls around the chest.\n"
              << "LightSurroundings = " << b(g_settings.lightSurroundings) << "\n"
              << "; That light: how far it reaches (about 70 = 1 meter) and how bright it is.\n"
@@ -832,12 +840,21 @@ namespace
         float                     height = 1.0f;  // its normal size
         float                     phase = 0.0f;   // so rays don't all move together
         float                     rate = 1.0f;    // each ray moves at a slightly different pace
+        float                     swing = 1.0f;   // how far it sways (curtains sway gently)
     };
 
     // Containers around you that the nearby scan checks. Filled from the game's "area loaded"
     // signal (see CellAttachListener below) and whenever a chest is seen any other way
     // (pointed at, opened, items moved, came into view). Main thread only.
     std::unordered_set<RE::FormID> g_nearbyContainers;
+
+    // A glowing material, how bright it is compared to the rest, and how fast its streaks drift.
+    struct GlowMaterial
+    {
+        RE::BSEffectShaderMaterial* material = nullptr;
+        float                       brightness = 1.0f;
+        float                       drift = 0.0f;
+    };
 
     struct SeamLight
     {
@@ -846,7 +863,7 @@ namespace
         RE::NiAVObject*               root = nullptr;  // the chest model it was attached to
         int                           tier = NO_TIER;
         std::vector<Ray>              rays;
-        std::vector<RE::BSEffectShaderMaterial*> materials;  // for the pulse
+        std::vector<GlowMaterial>     materials;  // for the pulse and the drifting streaks
     };
     std::unordered_map<RE::FormID, SeamLight> g_seamLights;  // main thread only
 
@@ -1011,6 +1028,68 @@ namespace
         return g_rayTemplates[a_tier].get();
     }
 
+    // ---- Aurora curtain panels: 3 variants per tier, plus the accent layer ----
+    std::unordered_map<std::string, RE::NiPointer<RE::NiNode>> g_auroraTemplates;
+    bool                                                       g_auroraModelMissing = false;
+
+    RE::NiNode* GetAuroraTemplate(bool a_accent, int a_tier, int a_variant)
+    {
+        static const char* tierNames[TIER_COUNT] = { "Legendary", "Epic", "Common" };
+        const std::string   path = std::string("ChestGlow\\") + (a_accent ? "AuroraAccent" : "AuroraCurtain") +
+                                 tierNames[a_tier] + std::to_string(a_variant + 1) + ".nif";
+        if (auto it = g_auroraTemplates.find(path); it != g_auroraTemplates.end()) {
+            return it->second.get();
+        }
+        if (g_auroraModelMissing) {
+            return nullptr;
+        }
+        auto* model = LoadModel(path.c_str());
+        if (!model) {
+            g_auroraModelMissing = true;
+            Log("ERROR: could not load meshes\\" + path + ". Using classic rays instead.");
+            return nullptr;
+        }
+        g_auroraTemplates[path].reset(model);
+        model->DecRefCount();
+        return model;
+    }
+
+    // The accent color: the tier color with its hue shifted, like the pink above
+    // purple or the teal above green in an aurora. Warm colors shift toward orange.
+    RE::Color AccentColor(RE::Color a_color)
+    {
+        float r = a_color.red / 255.0f, g = a_color.green / 255.0f, b = a_color.blue / 255.0f;
+        const float high = std::max({ r, g, b }), low = std::min({ r, g, b }), range = high - low;
+        float       hue = 0.0f;
+        if (range > 0.0001f) {
+            if (high == r) {
+                hue = 60.0f * std::fmod((g - b) / range, 6.0f);
+            } else if (high == g) {
+                hue = 60.0f * ((b - r) / range + 2.0f);
+            } else {
+                hue = 60.0f * ((r - g) / range + 4.0f);
+            }
+        }
+        if (hue < 0.0f) {
+            hue += 360.0f;
+        }
+        hue += (hue >= 20.0f && hue <= 90.0f) ? -30.0f : 50.0f;
+        hue = std::fmod(hue + 360.0f, 360.0f);
+        const float saturation = high > 0.0f ? range / high : 0.0f, value = high;
+        const float c = value * saturation, x = c * (1.0f - std::fabs(std::fmod(hue / 60.0f, 2.0f) - 1.0f)), m = value - c;
+        float       rr = 0, gg = 0, bb = 0;
+        switch (static_cast<int>(hue / 60.0f) % 6) {
+        case 0: rr = c, gg = x; break;
+        case 1: rr = x, gg = c; break;
+        case 2: gg = c, bb = x; break;
+        case 3: gg = x, bb = c; break;
+        case 4: rr = x, bb = c; break;
+        default: rr = c, bb = x; break;
+        }
+        auto toByte = [](float v) { return static_cast<std::uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        return RE::Color(toByte(rr + m), toByte(gg + m), toByte(bb + m), 255);
+    }
+
     // ---- Rotation helpers (for placing and moving the rays) ----
     RE::NiMatrix3 RotX(float a)
     {
@@ -1050,7 +1129,7 @@ namespace
             const float t = a_time * g_settings.danceSpeed * a_ray.rate;
             const float amount = g_settings.danceAmount;
             // Two waves mixed together so the motion doesn't look mechanical.
-            sway = amount * 0.22f * (std::sin(t * 1.7f + a_ray.phase) * 0.7f + std::sin(t * 2.9f + a_ray.phase * 1.3f) * 0.3f);
+            sway = amount * 0.22f * a_ray.swing * (std::sin(t * 1.7f + a_ray.phase) * 0.7f + std::sin(t * 2.9f + a_ray.phase * 1.3f) * 0.3f);
             stretch = 1.0f + amount * 0.25f * std::sin(t * 1.3f + a_ray.phase * 0.7f);
         }
         auto& local = a_ray.node->local;
@@ -1072,7 +1151,7 @@ namespace
 
     // Recolors every glowing part of a seam model (and lists its materials, for the pulse).
     void ColorSeamModel(RE::NiAVObject* a_model, RE::Color a_color,
-        std::vector<RE::BSEffectShaderMaterial*>* a_materials = nullptr)
+        std::vector<GlowMaterial>* a_materials = nullptr, float a_brightness = 1.0f, float a_drift = 0.0f)
     {
         RE::BSVisit::TraverseScenegraphGeometries(a_model, [&](RE::BSGeometry* a_geometry) {
             auto& props = a_geometry->GetGeometryRuntimeData().properties;
@@ -1083,9 +1162,9 @@ namespace
                 material->baseColor.green = a_color.green / 255.0f;
                 material->baseColor.blue = a_color.blue / 255.0f;
                 material->baseColor.alpha = 1.0f;
-                material->baseColorScale = PulseBrightness(SecondsNow());
+                material->baseColorScale = PulseBrightness(SecondsNow()) * a_brightness;
                 if (a_materials) {
-                    a_materials->push_back(material);
+                    a_materials->push_back({ material, a_brightness, a_drift });
                 }
             }
             return RE::BSVisit::BSVisitControl::kContinue;
@@ -1297,7 +1376,7 @@ namespace
         }
 
         // 'holder' sits at the seam. The light (if any) goes here.
-        auto* holder = RE::NiNode::Create(32);  // room for the glow, the rays and the light
+        auto* holder = RE::NiNode::Create(64);  // room for the glow, the rays (or curtains) and the light
         if (!holder) {
             return false;
         }
@@ -1385,6 +1464,9 @@ namespace
         }
 
         // Light rays: separate copies placed around the glow, so each can move on its own.
+        const bool aurora = g_settings.auroraRays && GetAuroraTemplate(false, a_tier, 0);
+        const float spacing = aurora ? 8.0f : 11.0f;  // aurora panels overlap into one curtain
+        const int   most = aurora ? 10 : 7;
         if (auto* rayTemplate = GetRayTemplate(a_tier)) {
             const float     halfX = (maxX - minX) * 0.5f + margin + 0.3f;
             const float     halfY = (maxY - minY) * 0.5f + margin + 0.3f;
@@ -1401,7 +1483,7 @@ namespace
             if (front) {
                 // Along the top edge of the front frame, fanning out toward the ends.
                 const float half = faceWidth * 0.5f;
-                const int   count = std::clamp(static_cast<int>(std::lround(half * 2.0f / 11.0f)), 2, 7);
+                const int   count = std::clamp(static_cast<int>(std::lround(half * 2.0f / spacing)), 2, most);
                 for (int i = 0; i < count; ++i) {
                     const float along = -half + (i + 0.5f) * (2.0f * half / count);
                     const auto [x, y] = turn(along, frontY - 0.3f);
@@ -1410,7 +1492,7 @@ namespace
             } else if (round) {
                 // Evenly around the ellipse, each ray facing straight out.
                 const float around = pi * (halfX + halfY);  // roughly the distance around
-                const int   count = std::clamp(static_cast<int>(std::lround(around / 11.0f)), 6, 14);
+                const int   count = std::clamp(static_cast<int>(std::lround(around / spacing)), 6, most * 2);
                 for (int i = 0; i < count; ++i) {
                     const float angle = 2.0f * pi * (i + 0.5f) / count;
                     spots.push_back({ halfX * std::cos(angle), halfY * std::sin(angle), angle + pi * 0.5f, 0.0f });
@@ -1426,7 +1508,7 @@ namespace
                 const Side sides[4] = { { halfX, 0.0f, halfY }, { halfX, pi, halfY }, { halfY, pi * 0.5f, halfX },
                     { halfY, -pi * 0.5f, halfX } };
                 for (const auto& side : sides) {
-                    const int count = std::clamp(static_cast<int>(std::lround(side.halfLength * 2.0f / 11.0f)), 2, 7);
+                    const int count = std::clamp(static_cast<int>(std::lround(side.halfLength * 2.0f / spacing)), 2, most);
                     for (int i = 0; i < count; ++i) {
                         const float along = -side.halfLength + (i + 0.5f) * (2.0f * side.halfLength / count);
                         const float px = along, py = -side.offset;  // "out" is -Y before turning
@@ -1436,33 +1518,58 @@ namespace
                 }
             }
 
-            for (std::size_t i = 0; i < spots.size(); ++i) {
+            // Adds one ray or curtain panel at a spot.
+            auto addPanel = [&](const Spot& a_spot, RE::NiNode* a_template, float a_k, bool a_accent) {
                 auto* node = RE::NiNode::Create(1);
-                auto* ray = CloneModel(rayTemplate);
-                if (!node || !ray) {
-                    continue;
+                auto* panel = CloneModel(a_template);
+                if (!node || !panel) {
+                    return;
                 }
-                const auto& spot = spots[i];
-                const float k = static_cast<float>(i);
+                const float out = a_accent ? 0.6f : 0.0f;  // the accent layer sits a little further out
                 node->name = "ChestGlowRay";
-                node->local.translate.x = spot.x;
-                node->local.translate.y = spot.y;
+                node->local.translate.x = a_spot.x + out * std::sin(a_spot.yaw);
+                node->local.translate.y = a_spot.y - out * std::cos(a_spot.yaw);
                 node->local.translate.z = 0.0f;
 
                 Ray r;
                 r.node.reset(node);
-                r.yaw = spot.yaw;
-                r.tilt = 0.35f;                                         // lean away from the container
-                r.lean = spot.lean;                                     // fan out toward the ends
-                r.height = 0.75f + 0.25f * std::cos(seed + k * 2.1f);  // vary heights a bit
-                r.phase = seed * 0.37f + k * 2.3f;
-                r.rate = 0.8f + 0.4f * std::fabs(std::sin(seed + k * 1.7f));
+                r.yaw = a_spot.yaw;
+                r.lean = a_spot.lean;
+                if (aurora) {
+                    r.tilt = a_accent ? 0.32f : 0.22f;                          // curtains lean only a little
+                    r.height = 0.9f + 0.15f * std::cos(seed + a_k * 1.3f);
+                    r.phase = seed * 0.37f + a_k * 1.1f + (a_accent ? 1.7f : 0.0f);
+                    r.rate = (0.5f + 0.25f * std::fabs(std::sin(seed + a_k * 1.7f))) * (a_accent ? 0.7f : 1.0f);
+                    r.swing = 0.5f;
+                } else {
+                    r.tilt = 0.35f;                                             // lean away from the container
+                    r.height = 0.75f + 0.25f * std::cos(seed + a_k * 2.1f);    // vary heights a bit
+                    r.phase = seed * 0.37f + a_k * 2.3f;
+                    r.rate = 0.8f + 0.4f * std::fabs(std::sin(seed + a_k * 1.7f));
+                }
                 PoseRay(r, SecondsNow());
 
-                ColorSeamModel(ray, g_settings.tiers[a_tier].color, &entry.materials);
-                node->AttachChild(ray, true);
+                const RE::Color color = a_accent ? AccentColor(g_settings.tiers[a_tier].color) : g_settings.tiers[a_tier].color;
+                const float     brightness = aurora ? (a_accent ? 0.5f : 0.9f) : 1.0f;
+                const float     drift = aurora ? (a_accent ? -0.012f : 0.02f) : 0.0f;  // streaks drift; accent the other way
+                ColorSeamModel(panel, color, &entry.materials, brightness, drift);
+                node->AttachChild(panel, true);
                 holder->AttachChild(node, true);
                 entry.rays.push_back(std::move(r));
+            };
+
+            for (std::size_t i = 0; i < spots.size(); ++i) {
+                const float k = static_cast<float>(i);
+                if (aurora) {
+                    addPanel(spots[i], GetAuroraTemplate(false, a_tier, static_cast<int>(i % 3)), k, false);
+                    if (g_settings.auroraAccent) {
+                        if (auto* accent = GetAuroraTemplate(true, a_tier, static_cast<int>((i + 1) % 3))) {
+                            addPanel(spots[i], accent, k, true);
+                        }
+                    }
+                } else {
+                    addPanel(spots[i], rayTemplate, k, false);
+                }
             }
         }
 
@@ -1505,8 +1612,14 @@ namespace
             if (!entry.node || !entry.node->parent) {
                 continue;  // its chest model went away; the scan will tidy it up
             }
-            for (auto* material : entry.materials) {
-                material->baseColorScale = brightness;
+            for (auto& glow : entry.materials) {
+                glow.material->baseColorScale = brightness * glow.brightness;
+                if (dance && glow.drift != 0.0f) {
+                    // Slide the aurora streaks sideways (the texture wraps around).
+                    const float offset = std::fmod(time * g_settings.danceSpeed * glow.drift, 1.0f);
+                    glow.material->texCoordOffset[0].x = offset;
+                    glow.material->texCoordOffset[1].x = offset;
+                }
             }
             if (dance) {
                 for (auto& ray : entry.rays) {
@@ -2285,6 +2398,10 @@ namespace
             changed |= g_checkbox("Pulse (fade on and off)", &g_settings.seamPulse);
             if (g_settings.seamPulse) {
                 g_sliderFloat("Pulse time (seconds from off to full)", &g_settings.pulseTime, 0.5f, 15.0f, "%.1f", 0);
+            }
+            changed |= g_checkbox("Aurora curtains (untick: classic rays)", &g_settings.auroraRays);
+            if (g_settings.auroraRays) {
+                changed |= g_checkbox("Aurora accent layer (a second, shifted color)", &g_settings.auroraAccent);
             }
             changed |= g_checkbox("Dancing rays", &g_settings.raysDance);
             if (g_settings.raysDance) {

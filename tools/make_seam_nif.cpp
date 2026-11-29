@@ -40,6 +40,7 @@ namespace
 		std::vector<Vector3>  verts;
 		std::vector<Vector2>  uvs;
 		std::vector<Triangle> tris;
+		std::vector<Color4>   colors;  // optional: per-corner transparency
 
 		// Adds a quad from 4 corners: bottom-left, bottom-right, top-right, top-left.
 		void Quad(Vector3 bl, Vector3 br, Vector3 tr, Vector3 tl,
@@ -93,6 +94,33 @@ namespace
 		const float baseHalf = 2.5f;
 		const float topHalf = 6.0f;
 		m.Quad({ -baseHalf, 0.0f, -1.0f }, { baseHalf, 0.0f, -1.0f }, { topHalf, 0.0f, RAY_HEIGHT }, { -topHalf, 0.0f, RAY_HEIGHT });
+		return m;
+	}
+
+	// An aurora curtain panel in game units: like a ray, but wide and soft. It fades out
+	// at its left and right edges (so panels blend into each other) and shows a
+	// different stretch of the streak texture per variant.
+	Mesh MakeCurtain(float a_width, float a_height, float a_baseZ, float a_uStart)
+	{
+		Mesh              m;
+		const float       xs[5] = { -0.5f, -0.25f, 0.0f, 0.25f, 0.5f };
+		const float       edge[5] = { 0.0f, 0.75f, 1.0f, 0.75f, 0.0f };
+		constexpr float   uSpan = 0.4f;  // how much of the streak texture one panel shows
+		for (int c = 0; c < 5; ++c) {
+			const float x = xs[c] * a_width;
+			const float u = a_uStart + (xs[c] + 0.5f) * uSpan;
+			m.verts.push_back({ x, 0.0f, a_baseZ });
+			m.uvs.push_back({ u, 1.0f });
+			m.colors.push_back(Color4(1.0f, 1.0f, 1.0f, edge[c]));
+			m.verts.push_back({ x, 0.0f, a_baseZ + a_height });
+			m.uvs.push_back({ u, 0.0f });
+			m.colors.push_back(Color4(1.0f, 1.0f, 1.0f, edge[c]));
+		}
+		for (uint16_t c = 0; c < 4; ++c) {
+			const uint16_t b0 = c * 2, t0 = c * 2 + 1, b1 = c * 2 + 2, t1 = c * 2 + 3;
+			m.tris.push_back({ b0, b1, t1 });
+			m.tris.push_back({ b0, t1, t0 });
+		}
 		return m;
 	}
 
@@ -160,7 +188,7 @@ namespace
 	}
 
 	void AddPart(NifFile& nif, const std::string& name, const Mesh& mesh, const std::string& texture, Color4 color,
-		Vector3 boundsCenter = Vector3(0.0f, 0.0f, RAY_HEIGHT * 0.3f), float boundsRadius = 80.0f)
+		Vector3 boundsCenter = Vector3(0.0f, 0.0f, RAY_HEIGHT * 0.3f), float boundsRadius = 80.0f, bool wrapU = false)
 	{
 		NiShape* shape = nif.CreateShapeFromData(name, &mesh.verts, &mesh.tris, &mesh.uvs, nullptr);
 
@@ -174,7 +202,7 @@ namespace
 		// Swap the default lighting shader for a glowing "effect" shader.
 		auto effect = std::make_unique<BSEffectShaderProperty>();
 		effect->sourceTexture.get() = texture;
-		effect->textureClampMode = 0;     // clamp, so gradients don't repeat
+		effect->textureClampMode = wrapU ? 2 : 0;  // clamp, so gradients don't repeat (aurora streaks wrap across)
 		effect->shaderFlags1 = 0x80000000;  // depth test on (hidden behind walls)
 		effect->shaderFlags2 = 0x00000010;  // double-sided, no depth write
 		effect->baseColor = color;
@@ -184,7 +212,14 @@ namespace
 		effect->falloffStartOpacity = 1.0f;
 		effect->falloffStopOpacity = 1.0f;
 		auto& hdr = nif.GetHeader();
+		if (!mesh.colors.empty()) {
+			effect->shaderFlags1 |= 0x00000008;  // vertex alpha
+			effect->shaderFlags2 |= 0x00000020;  // vertex colors
+		}
 		shape->ShaderPropertyRef()->index = hdr.AddBlock(std::move(effect));
+		if (!mesh.colors.empty()) {
+			nif.SetColorsForShape(shape, mesh.colors);
+		}
 
 		// Additive blending: light adds on top of what's behind it.
 		auto alpha = std::make_unique<NiAlphaProperty>();
@@ -227,6 +262,33 @@ namespace
 		return Save(nif, path);
 	}
 
+	// Aurora panels: 3 variants per tier, each showing a different stretch of the streaks.
+	bool BuildAurora(const std::string& dir, const std::string& tier, Color4 color)
+	{
+		bool ok = true;
+		for (int variant = 0; variant < 3; ++variant) {
+			const float uStart = variant * 0.31f;
+			const std::string v = std::to_string(variant + 1);
+			{
+				NifFile nif;
+				nif.Create(NiVersion::getSSE());
+				nif.GetRootNode()->name.get() = "ChestGlowAurora";
+				AddPart(nif, "Curtain", MakeCurtain(16.0f, 34.0f, -1.0f, uStart), Tex("AuroraCurtain", tier), color,
+					Vector3(0.0f, 0.0f, 17.0f), 28.0f, true);
+				ok &= Save(nif, dir + "/AuroraCurtain" + tier + v + ".nif");
+			}
+			{
+				NifFile nif;
+				nif.Create(NiVersion::getSSE());
+				nif.GetRootNode()->name.get() = "ChestGlowAuroraAccent";
+				AddPart(nif, "Accent", MakeCurtain(20.0f, 44.0f, 2.0f, 1.0f - uStart), Tex("AuroraAccent", tier), color,
+					Vector3(0.0f, 0.0f, 24.0f), 34.0f, true);
+				ok &= Save(nif, dir + "/AuroraAccent" + tier + v + ".nif");
+			}
+		}
+		return ok;
+	}
+
 	bool BuildLine(const std::string& path, const std::string& tier, Color4 color)
 	{
 		NifFile nif;
@@ -266,6 +328,9 @@ int main(int argc, char** argv)
 	ok &= BuildLine(dir + "/SeamLineLegendary.nif", "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
 	ok &= BuildLine(dir + "/SeamLineEpic.nif", "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
 	ok &= BuildLine(dir + "/SeamLineCommon.nif", "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
-	std::printf(ok ? "Saved 12 models.\n" : "FAILED to save.\n");
+	ok &= BuildAurora(dir, "Legendary", Color4(1.0f, 0.78f, 0.0f, 1.0f));
+	ok &= BuildAurora(dir, "Epic", Color4(0.67f, 0.24f, 1.0f, 1.0f));
+	ok &= BuildAurora(dir, "Common", Color4(0.24f, 0.86f, 0.31f, 1.0f));
+	std::printf(ok ? "Saved 30 models.\n" : "FAILED to save.\n");
 	return ok ? 0 : 1;
 }
